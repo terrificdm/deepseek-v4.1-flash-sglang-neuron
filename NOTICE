@@ -1,0 +1,72 @@
+deepseek-v4.1-flash-sglang-neuron
+Copyright 2026 The deepseek-v4.1-flash-sglang-neuron Authors
+
+This project is licensed under the Apache License, Version 2.0 (see LICENSE).
+
+Origin of the content: this repository is our reorganization of the content of the qingzwang/sglang-neuron
+repository (item 1 below). The deployment procedure, the release configuration, the published reference numbers
+and the plugin scripts that the steps call all come from that repository; we arranged them as a step-by-step
+tutorial for DeepSeek-V4.1-Flash-1214, wrapped the steps in parameterized scripts, and added our own measurements.
+PROVENANCE.md lists, for each part of this repository, where it comes from.
+
+-------------------------------------------------------------------------------
+1. qingzwang/sglang-neuron  (Apache License 2.0; a fork of sgl-project/sglang-neuron)
+   https://github.com/qingzwang/sglang-neuron
+   branch dsv41-trn2-pd-decode-v2, commit 6b157ecca309b68fd8ff14f02eec9066b4a59a3d
+-------------------------------------------------------------------------------
+  The DeepSeek-V4.1-Flash model code (sglang_neuron/models/dsv41) and the deployment tools (tools/dsv41) run as they
+  are in that commit; none of its files is copied into this repository. scripts/setup_node.sh clones it at the
+  pinned commit. The tutorial text follows its tools/dsv41/README.md ("Prerequisites", "Deploy and start the pair",
+  "Decode v2", "Expected numbers") and tools/dsv41/verify/PD_RETEST.md. The reference numbers quoted in README.md
+  and results/README.md are taken from tools/dsv41/README.md and tools/dsv41/verify/results/sdk234_v2/agentx_agx.txt
+  of that commit. scripts/start_pd.sh, stop_pd.sh, prepare_node.sh and run_agentx_point.sh call its pd/ scripts;
+  run_agentx_point.sh follows the logic of its agentx/agx_run.sh and agx_watch.sh, and the point metadata of its
+  agentx/point_pd.env.template.
+
+-------------------------------------------------------------------------------
+2. SGLang  (Apache License 2.0)
+   https://github.com/sgl-project/sglang  (commit 43881a719e42165ff987fb0273a6bf12eaeb7662)
+-------------------------------------------------------------------------------
+  Runtime dependency, cloned by scripts/setup_node.sh at the commit the plugin pins; no SGLang source is copied.
+  The deepseekv41 tool-call parser and the deepseek-v41 reasoning parser used by the launch commands are SGLang's.
+
+-------------------------------------------------------------------------------
+3. aws-neuron/nki-library  (Apache License 2.0)
+   https://github.com/aws-neuron/nki-library
+-------------------------------------------------------------------------------
+  Fetched at the commit the plugin pins, with the plugin's patch, by the plugin's third_party/fetch_nkilib.sh (called
+  from scripts/setup_node.sh); not redistributed here.
+
+-------------------------------------------------------------------------------
+4. ai-dynamo/nixl  (Apache License 2.0)
+   https://github.com/ai-dynamo/nixl
+-------------------------------------------------------------------------------
+  Built from source with the plugin's patches by the plugin's tools/build_nixl.sh (called from
+  scripts/setup_node.sh); not redistributed here.
+
+-------------------------------------------------------------------------------
+5. SemiAnalysisAI/InferenceX  (Apache License 2.0)
+   https://github.com/SemiAnalysisAI/InferenceX  (commit 8daf7a255cb7480b5b8afd9ad8c46e169e18e167)
+-------------------------------------------------------------------------------
+  The AgentX benchmark client and its result aggregation. scripts/setup_agentx.sh clones it and builds the client
+  environment the way its infx/bench/agentic/venv.py does; scripts/run_agentx_point.sh runs its
+  infx.results.agentic.process_agentic_result module. No InferenceX source is copied.
+  requirements/agentx-client-freeze.txt is the package list of that environment as we installed it.
+
+-------------------------------------------------------------------------------
+6. deepseek-ai/DeepSeek-V4.1-Flash-1214  (model repository: MIT License)
+   https://huggingface.co/deepseek-ai/DeepSeek-V4.1-Flash-1214  (revision 1589ebaad349c28fa53ee02584ff0b48c1728522)
+-------------------------------------------------------------------------------
+  Model weights are not included; scripts/download_model.sh downloads them. config/model.lock.json is the file list
+  (names, sizes, hashes) of that revision as published by Hugging Face. deepseek-recipe (MIT License,
+  https://github.com/deepseek-ai/deepseek-recipe) is installed from PyPI by scripts/setup_node.sh.
+
+-------------------------------------------------------------------------------
+7. Data
+-------------------------------------------------------------------------------
+  data/gsm8k_test_first5.json: the first 5 questions of the GSM8K test split (MIT License,
+      https://huggingface.co/datasets/openai/gsm8k).
+  scripts/build_evaldata.py downloads GSM8K (MIT), MMLU-Pro (TIGER-Lab/MMLU-Pro) and AIME 2025
+      (MathArena/aime_2025) from Hugging Face at pinned commits; the data is not included.
+  The AgentX traces (semianalysisai/cc-traces-weka-062126, Apache License 2.0) are downloaded by
+      scripts/setup_agentx.sh; they are not included.

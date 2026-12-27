@@ -1,0 +1,40 @@
+{
+ "model": "deepseek-ai/DeepSeek-V4.1-Flash@314113f8a7dadb388215396ba5fbee2c610a04d6",
+ "plugin": "qingzwang/sglang-neuron@6b157ecca309b68fd8ff14f02eec9066b4a59a3d",
+ "sglang": "43881a719e42165ff987fb0273a6bf12eaeb7662",
+ "instances": "2x trn2.48xlarge (1 prefill + 1 decode), Neuron SDK 2.34.0",
+ "mode": "AgentX benchmark mode, synthetic acceptance AL 3.51, fresh pair, no parser flags",
+ "client": "agentx profile (InferenceX 8daf7a2, agentx-harness 1.0.14), dataset semianalysis_cc_traces_weka_062126",
+ "concurrency": 16,
+ "duration_s": 3600,
+ "requests_total": 2334,
+ "requests_successful": 2157,
+ "errors": 0,
+ "output_throughput_tok_s": 569.65,
+ "per_accelerator_tok_s": {
+  "total": 2479.0,
+  "output": 17.8,
+  "accelerators_counted": 32
+ },
+ "ttft_s": {
+  "mean": 0.839,
+  "p50": 0.616,
+  "p90": 1.488,
+  "p95": 1.973
+ },
+ "tpot_ms": {
+  "p50": 9.9,
+  "p90": 10.94
+ },
+ "interactivity_tok_s_user": {
+  "p50": 100.95,
+  "p90": 91.23
+ },
+ "e2e_latency_s": {
+  "p50": 3.99,
+  "p90": 22.67
+ },
+ "cache_hit_rate": 0.9677,
+ "decode_queued_at_depth_2": true,
+ "experts_dropped": 0
+}
