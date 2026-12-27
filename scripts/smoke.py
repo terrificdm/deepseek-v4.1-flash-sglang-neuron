@@ -172,5 +172,6 @@ m = msg(r)
 record("effort", r.get("status") == 200 and (m.get("reasoning_content") or "") and "215" in (m.get("content") or ""), r,
        f"reasoning_content {len(m.get('reasoning_content') or '')} chars, content={(m.get('content') or '')[:60]!r}")
 
+os.makedirs(os.path.dirname(os.path.abspath(a.out)), exist_ok=True)
 json.dump({"url": a.url, "model": a.model, "ok": bool(ok_all), "results": results}, open(a.out, "w"), indent=1, ensure_ascii=False)
 print("SMOKE_OK" if ok_all else "SMOKE_FAILED")
