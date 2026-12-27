@@ -199,7 +199,8 @@ bash scripts/check_host.sh     # read-only
   16 Neuron devices, 16 EFA devices, the SDK versions, memory, free space on `/mnt/nvme` and `vm.max_map_count`. It ends
   with `CHECK_HOST PASS`.
 - To use another root than `/mnt/nvme/dsv41`, `export DSV41_ROOT=/mnt/nvme/dsv41<suffix>` in every shell on both
-  nodes before running any script.
+  nodes before running any script. The commands in this README are written with the default root: replace
+  `/mnt/nvme/dsv41` in them by your root.
 
 ## Step 2. Download the weights
 

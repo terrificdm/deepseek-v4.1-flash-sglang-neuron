@@ -191,7 +191,7 @@ bash scripts/check_host.sh     # 只读检查
 - `check_host.sh` 打印本机私网 IP（两台都记下来，第 4 步要用），并检查实例类型、16 个 Neuron 设备、16 个 EFA 设备、
   SDK 版本、内存、`/mnt/nvme` 剩余空间和 `vm.max_map_count`，最后输出 `CHECK_HOST PASS`。
 - 如果不用 `/mnt/nvme/dsv41` 作为根目录，在两台节点的每个 shell 里先 `export DSV41_ROOT=/mnt/nvme/dsv41<后缀>`，再运行
-  任何脚本。
+  任何脚本。本文的命令按默认根目录书写：把命令里的 `/mnt/nvme/dsv41` 换成你的根目录。
 
 ## 第 2 步：下载权重
 
