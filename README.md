@@ -196,7 +196,8 @@ bash scripts/check_host.sh     # read-only
 
 - `setup_host.sh` ends with `SETUP_HOST_OK`.
 - `check_host.sh` prints the node's private IP (write down both: Step 4 needs them) and checks the instance type,
-  16 Neuron devices, 16 EFA devices, the SDK versions, memory, free space on `/mnt/nvme` and `vm.max_map_count`. It ends
+  16 Neuron devices, 16 EFA devices, the SDK versions, memory, free space on `/mnt/nvme`, `vm.max_map_count` and that
+  root's login shell does not set `DSV41_PD_ENV` (the plugin's scripts would read that file instead of Step 4's). It ends
   with `CHECK_HOST PASS`.
 - To use another root than `/mnt/nvme/dsv41`, `export DSV41_ROOT=/mnt/nvme/dsv41<suffix>` in every shell on both
   nodes before running any script. The commands in this README are written with the default root: replace
@@ -596,6 +597,7 @@ This tutorial stops at a working, benchmarked deployment. Before production traf
 | `stop_pd.sh` prints `force-killing 64` / `left: N` | the prefill's ranks were still exiting; `scripts/stop_pd.sh` retries, wait and run it again |
 | AgentX fails with `CAPACITY: This parser can't support a document that big` | pyarrow 27 in the client venv; rebuild it with `scripts/setup_agentx.sh` after removing `agentx/runtime-*/venv` |
 | `tool_calls` empty and `<｜DSML｜...` text in `content`, or `</think>` in `content` | the parser flags are missing: check `EXTRA` in `pd.env` and `tool_call_parser` in `curl <server>/server_info` |
+| `check_host.sh`: `DSV41_PD_ENV (login shell)` is not `unset`, or a script reports paths outside `DSV41_ROOT` | `DSV41_PD_ENV` is set in root's environment or `~/.profile` (from an earlier plugin setup): the plugin's scripts then read that file, also in the remote commands of `pd_remote.sh` (login shells). Remove it on both nodes |
 | `PD_ENV_FAILED ...` | `pd.env` is missing, does not source, or a value is missing: run `scripts/write_pd_env.sh` again |
 | `BUSY <n>` when starting | a server already runs on the node: `bash scripts/stop_pd.sh` |
 | `Host key verification failed` or `Permission denied` from `pd_remote.sh` | Step 4: authorize the key on both nodes, then `scripts/setup_ssh.sh check` |

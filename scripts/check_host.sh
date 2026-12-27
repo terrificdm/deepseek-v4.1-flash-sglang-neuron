@@ -40,6 +40,9 @@ else
 fi
 MMC=$(sysctl -n vm.max_map_count)
 if [ "$MMC" -ge 1048576 ]; then ok "vm.max_map_count" "$MMC"; else no "vm.max_map_count" "$MMC" ">= 1048576"; fi
+# the plugin's scripts read DSV41_PD_ENV instead of the pd.env of Step 4 when it is set; pd_remote.sh runs its remote
+# commands in a login shell (bash -lc), so a value set in root's ~/.profile reaches them too
+chk "DSV41_PD_ENV (login shell)" "$(bash -lc 'echo ${DSV41_PD_ENV:-unset}' 2>/dev/null | tail -1)" unset
 BUSY=$(pgrep -fc 'sglang.launch_server|sglang::' || true)
 chk "running SGLang servers" "$BUSY" 0
 if [ $bad = 0 ]; then echo "CHECK_HOST PASS"; else echo "CHECK_HOST FAIL ($bad problems)"; exit 1; fi

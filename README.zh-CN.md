@@ -189,7 +189,8 @@ bash scripts/check_host.sh     # 只读检查
 
 - `setup_host.sh` 最后输出 `SETUP_HOST_OK`。
 - `check_host.sh` 打印本机私网 IP（两台都记下来，第 4 步要用），并检查实例类型、16 个 Neuron 设备、16 个 EFA 设备、
-  SDK 版本、内存、`/mnt/nvme` 剩余空间和 `vm.max_map_count`，最后输出 `CHECK_HOST PASS`。
+  SDK 版本、内存、`/mnt/nvme` 剩余空间、`vm.max_map_count`，以及 root 的登录 shell 没有设置 `DSV41_PD_ENV`（设置了的话
+  插件脚本会读那个文件，而不是第 4 步写的 pd.env），最后输出 `CHECK_HOST PASS`。
 - 如果不用 `/mnt/nvme/dsv41` 作为根目录，在两台节点的每个 shell 里先 `export DSV41_ROOT=/mnt/nvme/dsv41<后缀>`，再运行
   任何脚本。本文的命令按默认根目录书写：把命令里的 `/mnt/nvme/dsv41` 换成你的根目录。
 
@@ -566,6 +567,7 @@ GSM8K 97.12、MMLU-Pro 85.40、AIME ×8 合并 74.03。MMLU-Pro 的题目不一�
 | `stop_pd.sh` 打印 `force-killing 64` / `left: N` | prefill 的 rank 还在退出；`scripts/stop_pd.sh` 会重试，稍等后再运行一次 |
 | AgentX 报 `CAPACITY: This parser can't support a document that big` | 客户端 venv 里是 pyarrow 27；删掉 `agentx/runtime-*/venv` 后重新运行 `scripts/setup_agentx.sh` |
 | `tool_calls` 为空、`content` 里是 `<｜DSML｜...` 文本，或 `content` 里有 `</think>` | 缺少解析器参数：检查 `pd.env` 里的 `EXTRA`，以及 `curl <服务>/server_info` 里的 `tool_call_parser` |
+| `check_host.sh` 报 `DSV41_PD_ENV (login shell)` 不是 `unset`，或脚本打印的路径不在 `DSV41_ROOT` 下 | root 的环境或 `~/.profile` 里设置了 `DSV41_PD_ENV`（以前装插件时留下的）：插件脚本会读那个文件，`pd_remote.sh` 的远程命令（登录 shell）也一样。在两台节点上去掉它 |
 | `PD_ENV_FAILED ...` | `pd.env` 不存在、语法错误或缺值：重新运行 `scripts/write_pd_env.sh` |
 | 启动时报 `BUSY <n>` | 节点上已有服务在运行：`bash scripts/stop_pd.sh` |
 | `pd_remote.sh` 报 `Host key verification failed` 或 `Permission denied` | 第 4 步：在两台节点上授权公钥，然后 `scripts/setup_ssh.sh check` |
