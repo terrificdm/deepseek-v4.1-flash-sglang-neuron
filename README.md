@@ -423,7 +423,8 @@ Send the results back as `role: "tool"` messages with the matching `tool_call_id
 `tool_calls`, arguments as JSON strings), and the next turn answers from them. Tool calls also work with thinking on
 and streamed (`tool_calls` deltas, one index per call).
 
-**Python** (`pip install openai`):
+**Python** (the `openai` package; on the node, Ubuntu 24.04's system Python needs a venv for it:
+`python3 -m venv ~/openai-venv && ~/openai-venv/bin/pip install openai`, then run the code with `~/openai-venv/bin/python`):
 
 ```python
 from openai import OpenAI

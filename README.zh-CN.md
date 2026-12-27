@@ -405,7 +405,8 @@ curl -s $U/v1/chat/completions -H 'Content-Type: application/json' -d '{"model":
 把工具结果以 `role: "tool"` 消息发回（带对应的 `tool_call_id`；assistant 消息保留它的 `tool_calls`，arguments 是 JSON
 字符串），下一轮就会根据结果回答。开着 thinking 和流式时工具调用同样可用（流式为 `tool_calls` 增量，每个调用一个 index）。
 
-**Python**（`pip install openai`）：
+**Python**（需要 `openai` 包；在节点上 Ubuntu 24.04 的系统 Python 要用 venv 安装：
+`python3 -m venv ~/openai-venv && ~/openai-venv/bin/pip install openai`，然后用 `~/openai-venv/bin/python` 运行下面的代码）：
 
 ```python
 from openai import OpenAI
