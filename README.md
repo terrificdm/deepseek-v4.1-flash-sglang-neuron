@@ -77,9 +77,9 @@ Time from two fresh instances to the first request, as measured:
 | Step | Time |
 |---|---|
 | Step 2, download 510 GB on each node | about 2 minutes in our runs (depends on bandwidth to Hugging Face) |
-| Step 3, software | about 6 minutes |
+| Step 3, software | 4-6 minutes |
 | Step 5, decode stores | 19-25 minutes |
-| Step 6, first start (empty compile caches) | about 27 minutes; later starts about 10.5 minutes |
+| Step 6, first start (empty compile caches) | 27-30 minutes; later starts 10.5-12.5 minutes |
 | Step 9, one AgentX point | about 1 h 35 min |
 
 ## Prerequisites
@@ -225,7 +225,7 @@ hashes of the small files against [config/model.lock.json](config/model.lock.jso
 
 ```bash
 cd ~/deepseek-v4.1-flash-sglang-neuron
-bash scripts/setup_node.sh       # about 6 minutes; ends with SETUP_NODE_OK
+bash scripts/setup_node.sh       # 4-6 minutes; ends with SETUP_NODE_OK
 ```
 
 What [scripts/setup_node.sh](scripts/setup_node.sh) does, following the "Prerequisites" of the plugin's
@@ -339,8 +339,8 @@ FRESH_PD_READY serve
 [...] START_OK serve: http://<decode IP>:8000/v1/chat/completions, model deepseek-ai/DeepSeek-V4.1-Flash
 ```
 
-- First start, empty compile caches: about **27 minutes** (the prefill builds its 810 GB weight cache and compiles its
-  programs; the decode compiles its kernels). Later starts: about 10.5 minutes.
+- First start, empty compile caches: **27-30 minutes** (the prefill builds its 810 GB weight cache and compiles its
+  programs; the decode compiles its kernels). Later starts: 10.5-12.5 minutes.
 - Depth 1 is expected with real acceptance; depth 2 appears only in the benchmark mode (Step 9).
 - Server logs: prefill node `/mnt/nvme/dsv41/prefill/logs/pf_serve.log`, decode node
   `/mnt/nvme/dsv41/decode/logs/dec_serve.log` and `bal_serve.log`.
@@ -447,7 +447,7 @@ cd ~/deepseek-v4.1-flash-sglang-neuron
 python3 scripts/smoke.py --url $U --model-dir /mnt/nvme/dsv41/models/DeepSeek-V4.1-Flash-1214 --out /mnt/nvme/dsv41/results/smoke.json
 ```
 
-14 checks, about 2 minutes: `/v1/models`; the first 5 GSM8K test questions (answers 18, 3, 70000, 540, 20); a
+14 checks, under a minute: `/v1/models`; the first 5 GSM8K test questions (answers 18, 3, 70000, 540, 20); a
 ~100K-token prompt and its next turn (the second turn is served from the prefix cache); a conversation with a tool call
 and its result; the AgentX tool-call shape; three parallel tool calls, non-streamed and streamed; thinking with
 `reasoning_content`; `reasoning_effort`. The last line is `SMOKE_OK`.
@@ -503,7 +503,8 @@ interactivity p50 within a few percent of these. TTFT mean and p90 move between 
 published re-test of a clean clone: c16 TTFT p90 1.435 s against 1.628 s of the measured hour), so compare TTFT with
 ±25 %. At concurrency 32 the decode's 16 slots are full and requests wait for a slot: that wait sets the TTFT there.
 Our points were measured before the parser flags were added to the launch commands; the flags do not change the
-prompt or the generated tokens (results/README.md, section 6).
+prompt or the generated tokens (results/README.md, section 6). A clean-room run of this README from Step 1, with the
+flags, measured c16 within 1.3 % of the row above on every metric of the table (results/README.md, section 2).
 
 All four points, about 6.5 hours (each point starts its own fresh pair):
 
@@ -539,7 +540,7 @@ ones, and AIME varies between runs. Expected md5 of the data and details: [resul
 | Situation | What to do (decode node unless noted) |
 |---|---|
 | Stop the pair | `bash scripts/stop_pd.sh` (retries until the prefill's 64 ranks have exited) |
-| Restart the same configuration | `bash scripts/start_pd.sh <tag>`; about 10.5 minutes from the compile caches |
+| Restart the same configuration | `bash scripts/start_pd.sh <tag>`; 10.5-12.5 minutes from the compile caches |
 | Switch between serving and benchmark mode | `bash scripts/start_pd.sh serve` (real acceptance) / `AL=3.51 bash scripts/start_pd.sh <tag>` (`run_agentx_point.sh` does this itself) |
 | The prefill server exits (engine fault, device timeout) | the plugin's restart loop starts it again (8-12 minutes of warm-up); requests in flight fail. Check `PD_PREFILL_EXIT` in `pf_<tag>.log` |
 | Instance rebooted | the RAID is not mounted: `bash scripts/setup_host.sh` on both nodes (re-assembles and mounts), then `bash scripts/start_pd.sh <tag>` |

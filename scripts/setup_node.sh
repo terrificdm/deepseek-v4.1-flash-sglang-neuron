@@ -9,7 +9,7 @@
 #   7. deepseek-recipe into both role directories
 #   8. a code check of the plugin checkout (the plugin's verify/install_clean.sh, LC_ALL=C)
 # Each step is skipped when its result is already there; a failed step stops the script. Ends with SETUP_NODE_OK.
-# About 6 minutes (mostly downloads). Log: $DSV41_ROOT/logs/setup_node.log
+# 4-6 minutes (mostly downloads). Log: $DSV41_ROOT/logs/setup_node.log
 set -euo pipefail
 source "$(dirname "$0")/common.sh"
 need_root

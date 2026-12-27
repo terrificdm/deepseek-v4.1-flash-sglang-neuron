@@ -56,6 +56,14 @@ at depth 2`, 0 experts dropped, no prefill restart, no Traceback.
 - At concurrency 32 the decode's 16 slots are full and requests wait for a slot; that wait sets the TTFT there.
 - "Requests OK" counts the requests after the client's warm-up requests.
 
+**Clean-room re-run of c16.** On the same two instances, in new directories (a new `DSV41_ROOT`, new clones, new venvs,
+a new download of the weights, new stores, empty compile caches), following this tutorial's README from Step 1 with
+the parser flags on: 0 errors, `decode launches queued at depth 2`, 0 experts dropped, no prefill restart, no
+Traceback. Against the c16 row above: output throughput 568.51 tok/s (+0.1 %), TTFT mean / p90
+0.862 / 1.521 s (+0.7 % / +1.3 %), TPOT p50 9.85 ms (-0.4 %), interactivity p50
+101.48 tok/s/user (+0.3 %), 2157 requests OK, cache hit rate 0.968
+([agentx/cleanroom_1214_c16.summary.json](agentx/cleanroom_1214_c16.summary.json)).
+
 ## 3. AgentX: reproduction of the published numbers (original DeepSeek-V4.1-Flash)
 
 Before switching to 1214 we ran the original `deepseek-ai/DeepSeek-V4.1-Flash` (revision `314113f8`, the revision
@@ -174,17 +182,18 @@ both servers (the configuration of this tutorial). Temperature 0.
 | Step | Time |
 |---|---|
 | Model download (510 GB, each node from Hugging Face) | about 2 minutes in our runs |
-| Software setup (`setup_node.sh` steps) | about 6 minutes |
+| Software setup (`setup_node.sh` steps) | 4-6 minutes |
 | Decode stores (`build_stores.sh`) | 19-25 minutes, ~1.1 TB |
 | Token map | under 1 minute |
 | First start, empty compile caches | 26.7 minutes to `FRESH_PD_READY` (prefill: 810 GB weight cache built, programs compiled; decode: kernels compiled) |
 | First start of 1214 with the compile caches of the original model | 19.9 minutes (the compiled programs do not depend on the weights; the weight cache is rebuilt) |
 | Later starts | 10.3-10.7 minutes |
+| Clean-room run of this README: software / stores / first start / later start | 3.7-3.9 / 20.3 / 29.6 / 12.5 minutes (the start times include `start_pd.sh`'s stop and 80 s wait) |
 | One AgentX point (3600 s) | about 1.6 hours with start and aggregation |
 | Accuracy suite | about 22 minutes |
 
 ## 8. Files
 
 `agentx/<model>_c<N>.summary.json`: the numbers of sections 2 and 3 per point (`a_flash` = original model, `b_1214` =
-1214), extracted from the InferenceX JSON, aiperf's summary and the decode log. The full aggregated JSONs and logs
+1214, `cleanroom_1214` = the clean-room re-run of section 2), extracted from the InferenceX JSON, aiperf's summary and the decode log. The full aggregated JSONs and logs
 stay with us; they contain host-specific details.

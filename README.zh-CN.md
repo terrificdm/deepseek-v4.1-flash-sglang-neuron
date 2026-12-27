@@ -75,9 +75,9 @@ DeepSeek-V4.1-Flash-1214 实测（AgentX，每点 3600 s，压测模式；[resul
 | 步骤 | 耗时 |
 |---|---|
 | 第 2 步，每台下载 510 GB | 我们这次约 2 分钟（取决于到 Hugging Face 的带宽） |
-| 第 3 步，软件 | 约 6 分钟 |
+| 第 3 步，软件 | 4–6 分钟 |
 | 第 5 步，decode store | 19–25 分钟 |
-| 第 6 步，首次启动（编译缓存为空） | 约 27 分钟；之后每次启动约 10.5 分钟 |
+| 第 6 步，首次启动（编译缓存为空） | 27–30 分钟；之后每次启动 10.5–12.5 分钟 |
 | 第 9 步，一个 AgentX 测试点 | 约 1 小时 35 分钟 |
 
 ## 前提条件
@@ -215,7 +215,7 @@ tail -f /mnt/nvme/dsv41/logs/download.log      # 最后输出 MODEL_OK
 
 ```bash
 cd ~/deepseek-v4.1-flash-sglang-neuron
-bash scripts/setup_node.sh       # 约 6 分钟；最后输出 SETUP_NODE_OK
+bash scripts/setup_node.sh       # 4–6 分钟；最后输出 SETUP_NODE_OK
 ```
 
 [scripts/setup_node.sh](scripts/setup_node.sh) 按插件
@@ -324,8 +324,8 @@ FRESH_PD_READY serve
 [...] START_OK serve: http://<decode IP>:8000/v1/chat/completions, model deepseek-ai/DeepSeek-V4.1-Flash
 ```
 
-- 首次启动（编译缓存为空）约 **27 分钟**：prefill 生成 810 GB 的 weight cache 并编译程序，decode 编译 kernel。之后
-  每次启动约 10.5 分钟。
+- 首次启动（编译缓存为空）**27–30 分钟**：prefill 生成 810 GB 的 weight cache 并编译程序，decode 编译 kernel。之后
+  每次启动 10.5–12.5 分钟。
 - 真实接受模式下 depth 1 是正常的；depth 2 只在压测模式（第 9 步）出现。
 - 服务日志：prefill 节点 `/mnt/nvme/dsv41/prefill/logs/pf_serve.log`，decode 节点
   `/mnt/nvme/dsv41/decode/logs/dec_serve.log` 和 `bal_serve.log`。
@@ -429,7 +429,7 @@ cd ~/deepseek-v4.1-flash-sglang-neuron
 python3 scripts/smoke.py --url $U --model-dir /mnt/nvme/dsv41/models/DeepSeek-V4.1-Flash-1214 --out /mnt/nvme/dsv41/results/smoke.json
 ```
 
-共 14 项，约 2 分钟：`/v1/models`；GSM8K test 前 5 题（答案 18、3、70000、540、20）；一个约 10 万 token 的 prompt 和
+共 14 项，不到 1 分钟：`/v1/models`；GSM8K test 前 5 题（答案 18、3、70000、540、20）；一个约 10 万 token 的 prompt 和
 它的下一轮（第二轮命中前缀缓存）；带一次工具调用及其结果的对话；AgentX 的工具调用形状；三个并行工具调用（非流式和
 流式）；thinking 的 `reasoning_content`；`reasoning_effort`。最后一行是 `SMOKE_OK`。
 
@@ -479,7 +479,8 @@ cat /mnt/nvme/dsv41/results/agentx/c16/summary.txt
 相差几个百分点以内。TTFT 均值和 p90 在同一配置的不同小时之间会变化（公开的干净 clone 复测：c16 TTFT p90 为 1.435 s，
 原测那一小时为 1.628 s），所以 TTFT 按 ±25% 比较。并发 32 时 decode 的 16 个 slot 全满，请求要排队等 slot，TTFT 主要由
 这个等待决定。我们的测试点是在启动命令加上两个解析器参数之前测的；这两个参数不改变 prompt 和生成的 token
-（results/README.md 第 6 节）。
+（results/README.md 第 6 节）。按本 README 从第 1 步起在全新目录里重做一遍（带这两个参数），c16 的表中各项与上表 c16
+一行相差都在 1.3% 以内（results/README.md 第 2 节）。
 
 四个点全部跑完约 6.5 小时（每个点各自全新启动）：
 
@@ -514,7 +515,7 @@ GSM8K 97.12、MMLU-Pro 85.40、AIME ×8 合并 74.03。MMLU-Pro 的题目不一�
 | 情况 | 做法（未注明的都在 decode 节点上） |
 |---|---|
 | 停止服务 | `bash scripts/stop_pd.sh`（会重试，直到 prefill 的 64 个 rank 都退出） |
-| 同一配置重启 | `bash scripts/start_pd.sh <tag>`；有编译缓存时约 10.5 分钟 |
+| 同一配置重启 | `bash scripts/start_pd.sh <tag>`；有编译缓存时 10.5–12.5 分钟 |
 | 在服务模式和压测模式之间切换 | `bash scripts/start_pd.sh serve`（真实接受）/ `AL=3.51 bash scripts/start_pd.sh <tag>`（`run_agentx_point.sh` 会自己做） |
 | prefill 服务退出（引擎故障、设备超时） | 插件的重启循环会把它重新拉起（预热 8–12 分钟），进行中的请求会失败。在 `pf_<tag>.log` 里查 `PD_PREFILL_EXIT` |
 | 实例重启（reboot） | RAID 没有挂载：两台都运行 `bash scripts/setup_host.sh`（重新组装并挂载），然后 `bash scripts/start_pd.sh <tag>` |
