@@ -22,13 +22,17 @@ PROVENANCE.md lists, for each part of this repository, where it comes from.
   of that commit. scripts/start_pd.sh, stop_pd.sh, prepare_node.sh and run_agentx_point.sh call its pd/ scripts;
   run_agentx_point.sh follows the logic of its agentx/agx_run.sh and agx_watch.sh, and the point metadata of its
   agentx/point_pd.env.template.
+  patches/01-vision (layer 1, image input) holds our modifications of that commit as git patches: changes to its
+  files (diffs, with a few lines of the original files as context) and new files written by us. The patches state
+  the changed files; they are licensed under the Apache License 2.0, like the files they modify.
 
 -------------------------------------------------------------------------------
 2. SGLang  (Apache License 2.0)
    https://github.com/sgl-project/sglang  (commit 43881a719e42165ff987fb0273a6bf12eaeb7662)
 -------------------------------------------------------------------------------
   Runtime dependency, cloned by scripts/setup_node.sh at the commit the plugin pins; no SGLang source is copied.
-  The deepseekv41 tool-call parser and the deepseek-v41 reasoning parser used by the launch commands are SGLang's.
+  The deepseekv41 tool-call parser and the deepseek-v41 reasoning parser used by the launch commands are SGLang's,
+  and so is the DeepSeek-V4.1 image processor that layer 1 runs on the CPU (--image-processor-backend pil).
 
 -------------------------------------------------------------------------------
 3. aws-neuron/nki-library  (Apache License 2.0)

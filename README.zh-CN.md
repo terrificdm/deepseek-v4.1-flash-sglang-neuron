@@ -8,7 +8,8 @@
 > 仓库内容的再整理。模型代码、部署脚本、发布配置和公开的参考数字都来自该仓库；我们把它们整理成针对
 > `DeepSeek-V4.1-Flash-1214` 的一步步教程，把步骤包装成参数化脚本，并加上我们自己的实测结果。本仓库不包含
 > qingzwang/sglang-neuron 或 SGLang 的任何文件：脚本按锁定的 commit 克隆这两个仓库。详见 [NOTICE](NOTICE)、
-> [PROVENANCE.md](PROVENANCE.md)。
+> [PROVENANCE.md](PROVENANCE.md)。可选的图片输入层（[patches/01-vision](patches/01-vision/README.zh-CN.md)）是我们在该 commit
+> 之上自己做的改动，以补丁形式提供。
 
 本教程在两台 **trn2.48xlarge** 上用 SGLang 和 sglang-neuron 插件部署
 [deepseek-ai/DeepSeek-V4.1-Flash-1214](https://huggingface.co/deepseek-ai/DeepSeek-V4.1-Flash-1214)，prefill 和 decode
@@ -21,6 +22,7 @@
 ## 目录
 
 - [概览](#概览)
+- [版本层次](#版本层次)
 - [前提条件](#前提条件)
 - [第 0 步：开两台实例](#第-0-步开两台实例)
 - [第 1 步：主机准备和检查](#第-1-步主机准备和检查)
@@ -33,8 +35,10 @@
 - [第 8 步：冒烟测试](#第-8-步冒烟测试)
 - [第 9 步：压测（AgentX）](#第-9-步压测agentx)
 - [精度（可选）](#精度可选)
+- [图片输入（可选，第 1 层）](#图片输入可选第-1-层)
 - [停止、重启和恢复](#停止重启和恢复)
 - [限制](#限制)
+- [后续优化方向](#后续优化方向)
 - [上生产前需要自己补的事项](#上生产前需要自己补的事项)
 - [故障排查](#故障排查)
 - [仓库布局](#仓库布局)
@@ -53,7 +57,8 @@ prefill ══ KV 记录经 NIXL LIBFABRIC / EFA（设备到设备）══> dec
   draft。直接使用官方 checkpoint；decode 用的 FP8 expert store 在节点上由它转换生成。
 - **服务能力**：`/v1/chat/completions`（流式和非流式）、结构化 `tool_calls`（含一轮多个并行调用）、thinking 及
   `reasoning_content`、`reasoning_effort`、1,048,064 token 上下文、带主机内存层（HiCache）的前缀缓存。
-- **暂不支持**（详见[限制](#限制)）：图片输入、结构化输出 / JSON 模式、`tool_choice: "required"` 或指定函数、
+- **图片输入**：可选，需要第 1 层的补丁（[版本层次](#版本层次)）。
+- **暂不支持**（详见[限制](#限制)）：结构化输出 / JSON 模式、`tool_choice: "required"` 或指定函数、
   penalties / `logit_bias` / `n` > 1 / `logprobs`。
 
 DeepSeek-V4.1-Flash-1214 实测（AgentX，每点 3600 s，压测模式；[results/README.md](results/README.md)）：
@@ -79,6 +84,16 @@ DeepSeek-V4.1-Flash-1214 实测（AgentX，每点 3600 s，压测模式；[resul
 | 第 5 步，decode store | 19–25 分钟 |
 | 第 6 步，首次启动（编译缓存为空） | 27–30 分钟；之后每次启动 10.5–12.5 分钟 |
 | 第 9 步，一个 AgentX 测试点 | 约 1 小时 35 分钟 |
+
+## 版本层次
+
+本教程按层组织。第 0 层是插件公开的 commit 原样；之后每一层是在上一层之上的一组补丁，用
+[scripts/apply_patches.sh](scripts/apply_patches.sh) 应用。可以停在任何一层。每层的改动见 [CHANGELOG.md](CHANGELOG.md)。
+
+| 层 | 增加的内容 | 怎么得到 | 实测影响 | 已知限制 |
+|---|---|---|---|---|
+| 0（`layer0-text`） | 第 0–9 步的纯文本部署：qingzwang/sglang-neuron `6b157ec` 原样 | 第 0–9 步 | 本 README 里的各表 | [限制](#限制) |
+| 1（`layer1-vision`） | 图片输入：预处理在 CPU 上，ViT 和 aligner 在 prefill 节点的 NeuronCore 上；默认关闭，打开才生效 | `apply_patches.sh 01-vision`，再 `set_vision.sh on`（[patches/01-vision](patches/01-vision/README.zh-CN.md)） | 打开图片、只有文本请求时：AgentX c16 的吞吐、TPOT、交互与加同样 parser 参数的第 0 层相差 0.3% 以内，TTFT 均值 +1.8%；并发 1 时带图 TTFT 多 0.10–0.20 秒 | 并发 16 时带图处理量约为文本的 0.7；混合负载下慢尾偏慢；测试中出现过一次原因不明的 prefill 重启（[详情](patches/01-vision/README.zh-CN.md#已知限制)） |
 
 ## 前提条件
 
@@ -510,6 +525,41 @@ PY=/mnt/nvme/dsv41/venv/bin/python bash evals/evals_pd.sh /mnt/nvme/dsv41/result
 GSM8K 97.12、MMLU-Pro 85.40、AIME ×8 合并 74.03。MMLU-Pro 的题目不一定和公开结果相同，AIME 每次运行之间波动较大。
 数据的预期 md5 和详细说明见 [results/README.md 第 5 节](results/README.md#5-accuracy-1214)。
 
+## 图片输入（可选，第 1 层）
+
+第 1 层加上图片输入（OpenAI 的 `image_url`，以及 `/generate` 的 `image_data`），分工与 GPU 相同：图片预处理在两台节点的
+tokenizer 里用 CPU 做，ViT 和 aligner 在 prefill 节点的 NeuronCore 上算。默认关闭，所以第 1 层有两种用法：
+
+- **只用文本**（`set_vision.sh off`，或停在第 0 层）：不加载任何图片模块，文本的行为和性能与第 0 层相同（关掉图片时
+  AgentX c16：567.90 tok/s，TPOT p50 9.83 ms，TTFT 均值 0.886 秒，p90 1.529 秒）；chat 消息带 `image_url` 返回 400。
+- **需要读图**（`set_vision.sh on`）：两台节点设 `DSV41_VL=1`，启动参数加 `--enable-multimodal
+  --image-processor-backend pil --limit-mm-data-per-request {"image":64}`，balancer 设 `DSV41_BAL_FETCH_IMAGES=1`。
+  只有文本请求时性能基本不变（567.22 tok/s，TPOT 9.83 ms，TTFT 均值 0.896 秒，p90 1.536 秒）；大量带图请求同时来时，
+  带图请求的处理量约为同长度文本请求的 0.7。
+
+**两台节点**，先停掉服务（decode 节点上 `bash scripts/stop_pd.sh`）：
+
+```bash
+cd ~/deepseek-v4.1-flash-sglang-neuron
+bash scripts/apply_patches.sh 01-vision    # APPLY_OK 01-vision
+bash scripts/set_vision.sh on              # VISION_ON ... (md5 ...)：两台节点的 md5 相同
+```
+
+然后按第 6 步启动（`bash scripts/start_pd.sh serve`）。应用补丁后的第一次启动会重新编译（缓存为空时 22.0 分钟到就绪，
+之后重启 14.0 分钟）。请求示例（`U`、`M` 同第 7 步）：
+
+```bash
+IMG=$(base64 -w0 /path/to/picture.jpg)
+curl -s $U/v1/chat/completions -H 'Content-Type: application/json' -d '{"model": "'$M'", "max_tokens": 256,
+  "messages": [{"role": "user", "content": [
+    {"type": "image_url", "image_url": {"url": "data:image/jpeg;base64,'$IMG'"}},
+    {"type": "text", "text": "What is in this picture? Answer in one sentence."}]}]}'
+```
+
+补丁改了什么、请求限制、验证结果、全部实测数字、限制，以及怎么关掉或回退：
+[patches/01-vision/README.zh-CN.md](patches/01-vision/README.zh-CN.md)。结果：[results/README.md 第 9
+节](results/README.md#9-image-input-layer-1)。
+
 ## 停止、重启和恢复
 
 | 情况 | 做法（未注明的都在 decode 节点上） |
@@ -525,9 +575,16 @@ GSM8K 97.12、MMLU-Pro 85.40、AIME ×8 合并 74.03。MMLU-Pro 的题目不一�
 
 ## 限制
 
-- **暂不支持图片输入。** chat 消息里带 `image_url` 会返回 HTTP 400（"Model only supports text input"）。原生
-  `/generate` 接口接受 `image_data` 并返回 200，但**图片会被悄悄丢掉**：输出和 prompt token 数与不带图时完全相同。
-  不要往 `/generate` 发图片。
+- **图片输入需要第 1 层**（[图片输入](#图片输入可选第-1-层)）。在第 0 层，以及第 1 层关掉图片时，chat 消息里带
+  `image_url` 返回 HTTP 400（"Model only supports text input"）；原生 `/generate` 接口接受 `image_data` 并返回 200，
+  但**图片会被悄悄丢掉**（输出和 prompt token 数与不带图时相同）。打开图片后，两者都会使用图片。
+- **第 1 层图片输入的限制**（[详情](patches/01-vision/README.zh-CN.md#已知限制)）：并发 16、每个请求都带图时，处理量是
+  同长度文本请求的 0.67–0.70；AgentX c16 旁边每 5 秒 1 个带图请求时，TTFT p90 从 1.536 秒升到 1.754 秒；节点只接受
+  内联图片（URL 由 balancer 下载，只允许公网地址）；每个请求最多 64 张图、128,000,000 像素；不支持视频和音频。测试中
+  prefill 在首 token 采样遇到 NaN/inf logits 后重启过一次（5,079 个请求返回 502，之后 58,067 个请求没有复现）：客户端
+  遇到 502 应重试。
+- 开 reasoning parser 和思考时，只生成 1 个 token 的回答可能为空（这个 token 是 `</think>`）或是"�"（多字节字符的前
+  半个）。第 1 层的 AgentX 运行里，压测客户端把 1–2 个这样的 warm-up 请求记为错误。
 - **不支持结构化输出 / JSON 模式**：`response_format` 带 JSON schema 返回 400（"constrained generation ... not applied
   by the Neuron device sampler"），`tool_choice: "required"` 和在 `tool_choice` 里指定函数也返回 400。`tool_choice: "auto"`
   （默认）可用。
@@ -546,6 +603,14 @@ GSM8K 97.12、MMLU-Pro 85.40、AIME ×8 合并 74.03。MMLU-Pro 的题目不一�
   重复（插件 README "Known issues"）。
 - 服务用 `deepseek-ai/DeepSeek-V4.1-Flash` 这个名字注册 1214 权重。
 - 权重、store、weight cache 和编译缓存都在实例存储上；换实例后要重新生成。
+
+## 后续优化方向
+
+- **带图请求参与首 token 的两两配对**（第 1 层）：现在 prefill 的首 token 调用里文本请求两个一起算，带图请求一个一个算，
+  这是并发 16 时带图处理量只有文本约 0.7 的主要原因。配对需要图片程序的配对版本；预期收益是带图处理量接近同长度文本
+  请求。有一部分差距会留下：带图回答的投机接受长度更低（2.53，文本 2.94–3.18），这是模型本身的特性。
+- 采样前检查 logits 有无 NaN/inf，出现时保存该请求的输入和 logits，用来查明测试中那一次 prefill 重启的原因。
+- 开 reasoning parser 时只生成 1 个 token 的回答（为空或"�"）。
 
 ## 上生产前需要自己补的事项
 
@@ -595,6 +660,9 @@ GSM8K 97.12、MMLU-Pro 85.40、AIME ×8 合并 74.03。MMLU-Pro 的题目不一�
 | [scripts/smoke.py](scripts/smoke.py)、[data/gsm8k_test_first5.json](data/gsm8k_test_first5.json) | 冒烟测试 |
 | [scripts/setup_agentx.sh](scripts/setup_agentx.sh)、[run_agentx_point.sh](scripts/run_agentx_point.sh)、[summarize_agentx.py](scripts/summarize_agentx.py) | AgentX 压测 |
 | [scripts/build_evaldata.py](scripts/build_evaldata.py) | 插件 `evals_pd.sh` 用的精度数据 |
+| [patches/01-vision/](patches/01-vision/README.zh-CN.md) | 第 1 层图片输入：基于 `6b157ec` 的 4 个补丁、`series`、`layer.env`（基础和结果 tree）、说明 |
+| [scripts/apply_patches.sh](scripts/apply_patches.sh)、[set_vision.sh](scripts/set_vision.sh) | 把插件 checkout 切到某一层；在 `pd.env` 里打开或关掉图片输入 |
+| [CHANGELOG.md](CHANGELOG.md) | 各层及其改动 |
 | [requirements/](requirements/) | 实测时服务 venv 和压测客户端的包清单（参考） |
 | [results/](results/) | 我们的实测：AgentX（1214 和原版模型）、精度、接口行为、耗时 |
 | [NOTICE](NOTICE)、[PROVENANCE.md](PROVENANCE.md)、[LICENSE](LICENSE) | 内容出处、第三方来源、许可证 |

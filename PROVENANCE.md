@@ -38,4 +38,6 @@ written or measured by us.
 | `requirements/*.txt` | ours: `pip freeze` / `uv pip freeze` of the environments we measured with |
 | `data/gsm8k_test_first5.json` | the first 5 questions of the GSM8K test split (openai/gsm8k, MIT) |
 | `results/` | ours |
+| `patches/01-vision/*.patch` | ours: our changes to the plugin at `6b157ec` (image input), as `git format-patch` output; they modify plugin files and add new ones. The ViT and aligner implement the model's vision tower for the NeuronCores and were checked against the official reference code in the checkpoint's `inference/`; the image preprocessing is SGLang's |
+| `patches/01-vision/README*.md`, `series`, `layer.env`, `scripts/apply_patches.sh`, `scripts/set_vision.sh`, `CHANGELOG.md` | ours |
 | `LICENSE` | the Apache License 2.0 text |

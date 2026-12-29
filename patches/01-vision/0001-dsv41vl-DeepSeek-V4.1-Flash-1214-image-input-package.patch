@@ -1,0 +1,1691 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: terrificdm <62762145+terrificdm@users.noreply.github.com>
+Date: Tue, 29 Dec 2026 10:00:00 +0000
+Subject: [PATCH 1/4] dsv41vl: DeepSeek-V4.1-Flash-1214 image input package
+
+The ViT (32 blocks) and aligner on the prefill engine's 64 ranks (TP4 x CP16,
+buckets 2048 / 4608 / 9216 patches), the per-rank device encoder cache, the
+per-request image plan (MMPlan) and its admission rules, the image admission
+hook on both nodes' tokenizer (sizes, pixels, base64, per-node decode budget),
+and the VL variants of the encoder and tail programs (image rows of the
+embedding, bias_vl routing, Engram image mask).
+
+Nothing in this package is imported unless DSV41_VL=1.
+---
+ .../models/dsv41/dsv41vl/__init__.py          |  89 +++
+ sglang_neuron/models/dsv41/dsv41vl/admit.py   | 363 +++++++++++
+ sglang_neuron/models/dsv41/dsv41vl/encache.py | 116 ++++
+ sglang_neuron/models/dsv41/dsv41vl/plan.py    | 179 ++++++
+ sglang_neuron/models/dsv41/dsv41vl/vit.py     | 298 +++++++++
+ sglang_neuron/models/dsv41/dsv41vl/vlprog.py  | 582 ++++++++++++++++++
+ 6 files changed, 1627 insertions(+)
+ create mode 100644 sglang_neuron/models/dsv41/dsv41vl/__init__.py
+ create mode 100644 sglang_neuron/models/dsv41/dsv41vl/admit.py
+ create mode 100644 sglang_neuron/models/dsv41/dsv41vl/encache.py
+ create mode 100644 sglang_neuron/models/dsv41/dsv41vl/plan.py
+ create mode 100644 sglang_neuron/models/dsv41/dsv41vl/vit.py
+ create mode 100644 sglang_neuron/models/dsv41/dsv41vl/vlprog.py
+
+diff --git a/sglang_neuron/models/dsv41/dsv41vl/__init__.py b/sglang_neuron/models/dsv41/dsv41vl/__init__.py
+new file mode 100644
+index 0000000..51fc9dc
+--- /dev/null
++++ b/sglang_neuron/models/dsv41/dsv41vl/__init__.py
+@@ -0,0 +1,89 @@
++# SPDX-License-Identifier: Apache-2.0
++"""dsv41vl: DeepSeek-V4.1-Flash-1214 image input on the PD deployment.
++
++CPU (both nodes' tokenizer): SGLang's DeepseekV41ImageProcessor (PIL backend) + the admission hook (admit.py).
++trn2 (prefill node, the dsv41cp engine's 64 ranks): the ViT (TP4 x CP16, vit.py), the per-rank encoder cache
++(encache.py), the VL variants of the encoder / tail programs (vlprog.py). Decode: host ids handling only (ids.py).
++
++Everything here is off unless DSV41_VL=1; with DSV41_VL=0 no module of this package is imported by the serving path.
++"""
++from __future__ import annotations
++
++import json
++import os
++import time
++
++ON = os.environ.get("DSV41_VL", "0") == "1"
++
++# fixed values: no switch changes them
++VIT_BUCKETS = (2048, 4608, 9216)
++ENC_ROWS_TOTAL = 19456  # 19 x 1024
++ENC_ROWS_ALLOC = 18431  # rows 0..18430 allocatable; 18431..19454 the 1024-row garbage area; 19455 unused
++GARBAGE0 = ENC_ROWS_ALLOC
++SPAN_SLOTS = 1024  # vision_max_n_token: a span is <= 1024 rows (n_llm_h (n_llm_w + 1) + 2)
++PAD_ID = 2  # Engram pad (raw id) and the token the device ids carry at image positions
++IMAGE_TOKEN_ID = 129264
++PATCH = 14
++DOWN = 3
++CP, TP = 16, 4
++
++# token types (ref:image_processor.py)
++TEXT, IMAGE_START, IMAGE, IMAGE_NEW_LINE, IMAGE_END = -1, 0, 1, 2, 3
++
++
++def env_int(name: str, default: int) -> int:
++    v = os.environ.get(name)
++    return int(v) if v not in (None, "") else int(default)
++
++
++_VOCAB = [None]
++
++
++def vocab_size() -> int:
++    """The checkpoint's vocab_size ($MODEL_DIR/config.json; 129280 for 1214)."""
++    if _VOCAB[0] is None:
++        v = 129280
++        for d in (os.environ.get("MODEL_DIR"), os.environ.get("DSV41_HF_INFERENCE")):
++            if not d:
++                continue
++            for p in (os.path.join(d, "config.json"), os.path.join(d, "..", "config.json")):
++                try:
++                    c = json.load(open(p))
++                    v = int(c.get("vocab_size") or (c.get("text_config") or {})["vocab_size"])
++                    break
++                except Exception:  # noqa: BLE001
++                    continue
++            else:
++                continue
++            break
++        _VOCAB[0] = v
++    return _VOCAB[0]
++
++
++def force_bucket():
++    """DSV41_VL_FORCE_BUCKET=<B> (test switch): one of VIT_BUCKETS or the engine refuses to start."""
++    v = os.environ.get("DSV41_VL_FORCE_BUCKET", "")
++    if not v:
++        return None
++    b = int(v)
++    if b not in VIT_BUCKETS:
++        raise RuntimeError(f"DSV41_VL_FORCE_BUCKET={v}: must be one of {VIT_BUCKETS}")
++    return b
++
++
++def bucket_of(n_patches: int) -> int:
++    """The ViT bucket of an image of n_patches (the smallest holding it; DSV41_VL_FORCE_BUCKET overrides)."""
++    fb = force_bucket()
++    if fb is not None:
++        if n_patches > fb:
++            raise ValueError(f"an image of {n_patches} patches does not fit the forced ViT bucket {fb}")
++        return fb
++    for b in VIT_BUCKETS:
++        if n_patches <= b:
++            return b
++    raise ValueError(f"an image of {n_patches} patches exceeds the largest ViT bucket {VIT_BUCKETS[-1]}")
++
++
++def event(kind: str, *fields) -> None:
++    """rank-0 execution events: VL_REQ / VL_EXEC / VIT_EXEC <UTC seconds> ...; printed to the prefill log."""
++    print(" ".join([kind, f"{time.time():.6f}"] + [str(f) for f in fields]), flush=True)
+diff --git a/sglang_neuron/models/dsv41/dsv41vl/admit.py b/sglang_neuron/models/dsv41/dsv41vl/admit.py
+new file mode 100644
+index 0000000..091df9f
+--- /dev/null
++++ b/sglang_neuron/models/dsv41/dsv41vl/admit.py
+@@ -0,0 +1,363 @@
++# SPDX-License-Identifier: Apache-2.0
++"""Image admission on both nodes' tokenizer: AROUND TokenizerManager._tokenize_one_request, before any
++image is classified, decoded or loaded by SGLang; plus the request-body limit middleware (both nodes and the balancer).
++
++Order of the checks (each failure: ValueError -> HTTP 400 with the message; nothing is decoded after a failure):
++  0 input_ids: ints (not bool) in [0, vocab_size)
++  6 caller-provided mm_hashes: refused (image identity comes only from the checked bytes)
++  7 video / audio input: refused
++  1 image count <= --limit-mm-data-per-request image (before any decode)
++  2 item types: bytes | str | ImageData(url); str: data:image/<sub>;base64,<payload> | URI scheme (refused) | raw base64
++  3 sizes without decoding: lower bound 3n/4 - 2 per image / per request, then the canonical base64 syntax scan, then
++    the exact decoded length 3n/4 - pad (single <= 20 MiB, request <= DSV41_VL_MAX_REQ_IMAGE_BYTES); then strict decode
++    and the same checks on the bytes
++  4 pixels: header-only PIL.Image.open: w, h <= 32768, w h <= Image.MAX_IMAGE_PIXELS (89,478,485, set explicitly);
++    sum over the request <= DSV41_VL_MAX_REQ_PIXELS; then the node's decode budget DSV41_VL_MAX_INFLIGHT_PIXELS
++    (per tokenizer process; FIFO asyncio.Condition; waits, never refuses)
++  5 the request's image_data becomes the checked bytes (SGLang's load_image opens bytes directly: no path, no URL)
++The original function runs in its own task under asyncio.shield; the budget is returned after it ends, also when the
++request is cancelled.
++"""
++from __future__ import annotations
++
++import asyncio
++import io
++import os
++import re
++import time
++from collections import deque
++
++MIB = 1 << 20
++MAX_IMAGE_BYTES = 20 * MIB
++MAX_SIDE = 32768
++MAX_IMAGE_PIXELS = 89478485  # Pillow's default (GPU SGLang and the 1214 processor use it unchanged)
++DEFAULTS = {"DSV41_VL_MAX_REQ_IMAGE_BYTES": 128 * MIB, "DSV41_VL_MAX_REQ_PIXELS": 128000000,
++            "DSV41_VL_MAX_INFLIGHT_PIXELS": 256000000, "DSV41_VL_MAX_BODY_BYTES": 192 * MIB,
++            "DSV41_BAL_MAX_BODY_BYTES": 192 * MIB}
++_DATA_RE = re.compile(r"^data:image/[a-z0-9.+-]{1,32};base64,", re.IGNORECASE)
++_SCHEME_RE = re.compile(r"^[A-Za-z][A-Za-z0-9+.-]*:")
++_B64_RE = re.compile(r"[A-Za-z0-9+/]*={0,2}")
++TOKENIZER_TARGET = "sglang.srt.managers.tokenizer_manager.TokenizerManager._tokenize_one_request"
++TM_INIT_TARGET = "sglang.srt.managers.tokenizer_manager.TokenizerManager.init_tokenizer_and_processor"
++
++
++def limit(name: str, environ=os.environ) -> int:
++    v = environ.get(name, "")
++    return int(v) if v != "" else int(DEFAULTS[name])
++
++
++class AdmitError(ValueError):
++    """A refused image request (HTTP 400); the message names the rule, never an address or a path."""
++
++
++# ---------------------------------------------------------------- budget ------------------------------------------
++class PixelBudget:
++    """The node tokenizer's decode budget: an asyncio.Condition and a FIFO of tickets. A request takes all its pixels
++    at once when it is at the head and they fit; it never holds a part while waiting for the rest; the head can
++    always go once the earlier requests return theirs (a single request <= the budget), so no deadlock."""
++
++    def __init__(self, cap: int):
++        self.cap = int(cap)
++        self.used = 0
++        self.holders = 0
++        self.q = deque()
++        self._cond = None
++        self.log = []  # (event, rid, px, used) for the tests
++
++    def cond(self):
++        if self._cond is None:
++            self._cond = asyncio.Condition()
++        return self._cond
++
++    async def acquire(self, rid, px: int):
++        """-> (waited, wait_s, holders when the wait began, requests ahead when the wait began)."""
++        c = self.cond()
++        t0 = time.time()
++        async with c:
++            tk = object()
++            self.q.append(tk)
++            holders0, ahead0, waited = self.holders, len(self.q) - 1, False
++            try:
++                while self.q[0] is not tk or self.used + px > self.cap:
++                    waited = True
++                    await c.wait()
++            except BaseException:
++                self.q.remove(tk)
++                c.notify_all()
++                raise
++            self.q.popleft()
++            self.used += px
++            self.holders += 1
++            self.log.append(("acquire", rid, px, self.used))
++            c.notify_all()
++        return waited, time.time() - t0, holders0, ahead0
++
++    async def release(self, rid, px: int) -> None:
++        c = self.cond()
++        async with c:  # the lock is never held across a suspension: this does not suspend
++            self.used -= px
++            self.holders -= 1
++            self.log.append(("release", rid, px, self.used))
++            c.notify_all()
++
++
++_BUDGET = [None]
++
++
++def budget() -> PixelBudget:
++    if _BUDGET[0] is None:
++        _BUDGET[0] = PixelBudget(limit("DSV41_VL_MAX_INFLIGHT_PIXELS") // max(1, _WORKERS[0]))
++    return _BUDGET[0]
++
++
++_WORKERS = [1]
++
++
++def check_budget_config(workers: int, environ=os.environ) -> None:
++    """MAX_INFLIGHT_PIXELS // tokenizer processes >= MAX_REQ_PIXELS >= Image.MAX_IMAGE_PIXELS, else no
++    start (a legal request would never be admitted and the FIFO would block every later image request)."""
++    inflight = limit("DSV41_VL_MAX_INFLIGHT_PIXELS", environ)
++    req = limit("DSV41_VL_MAX_REQ_PIXELS", environ)
++    per = inflight // max(1, int(workers))
++    if not per >= req >= MAX_IMAGE_PIXELS:
++        raise ValueError(f"DSV41_VL pixel limits: DSV41_VL_MAX_INFLIGHT_PIXELS {inflight} // tokenizer processes "
++                         f"{workers} = {per} >= DSV41_VL_MAX_REQ_PIXELS {req} >= Image.MAX_IMAGE_PIXELS "
++                         f"{MAX_IMAGE_PIXELS} does not hold")
++
++
++# ---------------------------------------------------------------- checks ------------------------------------------
++def _flat_ids(x):
++    if x is None:
++        return []
++    if isinstance(x, (list, tuple)) and x and isinstance(x[0], (list, tuple)):
++        return [t for r in x for t in r]
++    return list(x) if isinstance(x, (list, tuple)) else [x]
++
++
++def check_input_ids(input_ids, vocab: int) -> None:
++    ids = _flat_ids(input_ids)
++    if ids and set(map(type, ids)) == {int}:  # every id a plain int (the served chat path): the range in C
++        if min(ids) < 0 or max(ids) >= vocab:  # (505k ids: 16 ms instead of 30 ms on a node)
++            raise AdmitError("input_ids out of vocabulary range")
++        return
++    for t in ids:
++        if isinstance(t, bool) or not isinstance(t, int) or t < 0 or t >= vocab:
++            raise AdmitError("input_ids out of vocabulary range")
++
++
++def _as_list(v):
++    if v is None:
++        return []
++    return list(v) if isinstance(v, (list, tuple)) else [v]
++
++
++def _nonempty(v) -> bool:
++    return any(x not in (None, "", [], {}) for x in _as_list(v))
++
++
++def classify(item):
++    """-> ("bytes", b) | ("b64", payload) ; AdmitError for anything else (no decode here)."""
++    if isinstance(item, (bytes, bytearray, memoryview)):
++        return "bytes", bytes(item)
++    if not isinstance(item, str) and hasattr(item, "url") and type(item).__name__ == "ImageData":
++        item = item.url
++    if not isinstance(item, str):
++        raise AdmitError(f"unsupported image item type {type(item).__name__} (send a data URL, base64 or bytes)")
++    m = _DATA_RE.match(item)
++    if m:
++        return "b64", item[m.end():]
++    if item.startswith("data:") or _SCHEME_RE.match(item):
++        raise AdmitError("only inline images are accepted (a data:image/...;base64 URL, base64 or bytes); "
++                         "remote and file images are not fetched by the node")
++    return "b64", item
++
++
++def b64_len_bounds(n: int):
++    """(lower bound, upper bound) of the decoded length of a payload of n chars (n % 4 == 0 checked by the caller)."""
++    return max(0, 3 * n // 4 - 2), 3 * n // 4
++
++
++def check_b64_syntax(s: str) -> int:
++    """Canonical standard base64 (alphabet, <= 2 '=' only at the end, no whitespace, n % 4 == 0) -> the exact decoded
++    length 3n/4 - pad; AdmitError otherwise. No output is allocated."""
++    n = len(s)
++    if n % 4 or not _B64_RE.fullmatch(s):
++        raise AdmitError("image payload is not canonical standard base64")
++    pad = 2 if s.endswith("==") else (1 if s.endswith("=") else 0)
++    return 3 * n // 4 - pad
++
++
++def b64decode(s: str) -> bytes:
++    try:
++        import pybase64
++        return pybase64.b64decode(s, validate=True)
++    except ImportError:
++        import base64
++        return base64.b64decode(s, validate=True)
++
++
++def image_size(b: bytes):
++    """Header-only (w, h) through PIL.Image.open (no pixel decode); AdmitError when PIL cannot read it."""
++    from PIL import Image
++    try:
++        with Image.open(io.BytesIO(b)) as im:
++            return int(im.size[0]), int(im.size[1])
++    except Image.DecompressionBombError:
++        raise AdmitError(f"image exceeds {MAX_IMAGE_PIXELS} pixels")
++    except Exception:  # noqa: BLE001
++        raise AdmitError("image bytes cannot be decoded (not a supported image)")
++
++
++def check(obj, vocab: int, max_images: int):
++    """All checks except the budget. -> (list of checked bytes, pixels of the request, list type of image_data)."""
++    check_input_ids(getattr(obj, "input_ids", None), vocab)
++    if _nonempty(getattr(obj, "mm_hashes", None)):
++        raise AdmitError("mm_hashes is not accepted: the image identity is computed from the image bytes")
++    if _nonempty(getattr(obj, "video_data", None)) or _nonempty(getattr(obj, "audio_data", None)):
++        raise AdmitError("video and audio input are not supported by DeepSeek-V4.1")
++    items = _as_list(getattr(obj, "image_data", None))
++    items = [x for x in items if x is not None]
++    if not items:
++        return None, 0
++    if len(items) > max_images:
++        raise AdmitError(f"{len(items)} images in one request; at most {max_images}")
++    kinds = [classify(x) for x in items]
++    cap = limit("DSV41_VL_MAX_REQ_IMAGE_BYTES")
++    lo_sum = 0
++    for k, v in kinds:  # lower bounds first: no scan of an oversize payload
++        lo = len(v) if k == "bytes" else b64_len_bounds(len(v))[0]
++        if lo > MAX_IMAGE_BYTES:
++            raise AdmitError(f"an image is larger than {MAX_IMAGE_BYTES} bytes")
++        lo_sum += lo
++    if lo_sum > cap:
++        raise AdmitError(f"the request's images are larger than {cap} bytes")
++    exact = []
++    for k, v in kinds:
++        exact.append(len(v) if k == "bytes" else check_b64_syntax(v))
++    if max(exact) > MAX_IMAGE_BYTES:
++        raise AdmitError(f"an image is larger than {MAX_IMAGE_BYTES} bytes")
++    if sum(exact) > cap:
++        raise AdmitError(f"the request's images are larger than {cap} bytes")
++    raw = [v if k == "bytes" else _decode(v) for k, v in kinds]
++    if max(len(b) for b in raw) > MAX_IMAGE_BYTES or sum(len(b) for b in raw) > cap:
++        raise AdmitError("image size limit exceeded")
++    from PIL import Image
++    Image.MAX_IMAGE_PIXELS = MAX_IMAGE_PIXELS
++    px = 0
++    for b in raw:
++        w, h = image_size(b)
++        if w > MAX_SIDE or h > MAX_SIDE:
++            raise AdmitError(f"image side larger than {MAX_SIDE}")
++        if w * h > Image.MAX_IMAGE_PIXELS:
++            raise AdmitError(f"image exceeds {Image.MAX_IMAGE_PIXELS} pixels")
++        px += w * h
++    rp = limit("DSV41_VL_MAX_REQ_PIXELS")
++    if px > rp:
++        raise AdmitError(f"the request's images have {px} pixels; at most {rp}")
++    return raw, px
++
++
++def _decode(v: str) -> bytes:
++    try:
++        return b64decode(v)
++    except Exception:  # noqa: BLE001
++        raise AdmitError("image payload is not valid base64")
++
++
++def _rewrite(obj, raw) -> None:
++    cur = getattr(obj, "image_data", None)
++    obj.image_data = list(raw) if isinstance(cur, (list, tuple)) else raw[0]
++
++
++# ---------------------------------------------------------------- the hook -----------------------------------------
++def _max_images(tm) -> int:
++    lim = getattr(getattr(tm, "server_args", None), "limit_mm_data_per_request", None)
++    if isinstance(lim, str):
++        import json
++        lim = json.loads(lim)
++    if isinstance(lim, dict) and lim.get("image") is not None:
++        return int(lim["image"])
++    return 64
++
++
++_BACKEND_LOGGED = []
++
++
++async def admit_and_run(original_fn, tm, obj, *args, **kwargs):
++    """The AROUND hook body (tm: the TokenizerManager)."""
++    vocab = int(tm.model_config.vocab_size)
++    try:
++        raw, px = check(obj, vocab, _max_images(tm))
++    except AdmitError as e:  # log line (rejected at the hook, before any image is loaded)
++        print(f"VL_ADMIT_REJECT {getattr(obj, 'rid', None)} {str(e)[:200]}", flush=True)
++        raise
++    if raw is None:  # no image: today's function (input_ids already checked)
++        return await original_fn(tm, obj, *args, **kwargs)
++    rid = getattr(obj, "rid", None)
++    if not _BACKEND_LOGGED:  # the served processor's backend, once a tokenizer process
++        _BACKEND_LOGGED.append(1)
++        print(f"VL_PREPROCESS_BACKEND preprocess_backend="
++              f"{getattr(getattr(tm, 'mm_processor', None), 'preprocess_backend', None)}", flush=True)
++    if _BUDGET[0] is None:  # this tokenizer process's share of the node budget (the limits are checked at launch too)
++        n = int(getattr(getattr(tm, "server_args", None), "tokenizer_worker_num", 1) or 1)
++        check_budget_config(n)
++        set_tokenizer_workers(n)
++    bud = budget()
++    waited, wait_s, holders0, ahead0 = await bud.acquire(rid, px)
++    try:
++        if waited:
++            print(f"VL_PIXEL_WAIT {rid} {px} {wait_s:.3f} {bud.used} {holders0} {ahead0}", flush=True)
++        print(f"VL_ADMIT_PASS {rid} {len(raw)} {px} {time.time():.6f}", flush=True)  # the processor loads them next
++        _rewrite(obj, raw)
++        task = asyncio.ensure_future(original_fn(tm, obj, *args, **kwargs))
++        try:
++            return await asyncio.shield(task)
++        except asyncio.CancelledError:
++            while not task.done():  # the loads already submitted keep running: return the budget after them
++                try:
++                    await asyncio.wait({task})
++                except asyncio.CancelledError:
++                    continue
++            if not task.cancelled():
++                task.exception()  # retrieved (the request is gone)
++            raise
++    finally:
++        await bud.release(rid, px)
++
++
++def keep_tokenizers_parallelism(original_fn, *args, **kwargs):
++    """The AROUND hook of TokenizerManager.init_tokenizer_and_processor: SGLang sets TOKENIZERS_PARALLELISM=false for
++    a multimodal model's tokenizer, and the DeepSeek-V4.1 chat encoder (deepseek_recipe) then encodes a long prompt on
++    one thread (505k tokens: 0.585 s instead of 0.083 s, on both nodes before the first token).
++    The variable goes back to what it was before (the baseline, without --enable-multimodal, never sets it)."""
++    before = os.environ.get("TOKENIZERS_PARALLELISM")
++    try:
++        return original_fn(*args, **kwargs)
++    finally:
++        if before is None:
++            os.environ.pop("TOKENIZERS_PARALLELISM", None)
++        else:
++            os.environ["TOKENIZERS_PARALLELISM"] = before
++
++
++def register(HookRegistry, HookType) -> None:
++    """DSV41_VL=1 (general_plugin): the tokenizer hooks, Image.MAX_IMAGE_PIXELS, the node body limit middleware."""
++    from PIL import Image
++    Image.MAX_IMAGE_PIXELS = MAX_IMAGE_PIXELS
++
++    async def _vl_tokenize_one_request(original_fn, self, obj, *args, **kwargs):
++        return await admit_and_run(original_fn, self, obj, *args, **kwargs)
++    HookRegistry.register(TOKENIZER_TARGET, _vl_tokenize_one_request, HookType.AROUND)
++    HookRegistry.register(TM_INIT_TARGET, keep_tokenizers_parallelism, HookType.AROUND)
++    import sglang.srt.entrypoints.http_server as hs  # (already imported by the plugin's http hooks)
++    if not getattr(hs.app, "_dsv41_vl_body_limit", False):
++        hs.app.add_middleware(BodyLimitMiddleware, max_bytes=limit("DSV41_VL_MAX_BODY_BYTES"))
++        hs.app._dsv41_vl_body_limit = True
++
++
++def set_tokenizer_workers(n: int) -> None:
++    _WORKERS[0] = max(1, int(n))
++    _BUDGET[0] = None
++
++
++from sglang_neuron.disaggregation.body_limit import BodyLimitMiddleware  # noqa: E402 (shared with the balancer)
+diff --git a/sglang_neuron/models/dsv41/dsv41vl/encache.py b/sglang_neuron/models/dsv41/dsv41vl/encache.py
+new file mode 100644
+index 0000000..7639052
+--- /dev/null
++++ b/sglang_neuron/models/dsv41/dsv41vl/encache.py
+@@ -0,0 +1,116 @@
++# SPDX-License-Identifier: Apache-2.0
++"""The host index of the per-rank device encoder cache.
++
++Device: enc_cache [19456, 5120] bf16 a rank (rows 0..18430 allocatable, 18431..19454 garbage, 19455 unused).
++Host (identical on every rank: the same calls in the same order): image key -> rows (any rows; a span of L rows
++takes L rows), LRU order, pins. Pins live for one sub-chunk only: pin_for(images) before the sub-chunk, release_pins()
++after its cp_e2pre*_vl is issued (finally). Between sub-chunks / calls entries are only LRU-kept and may be evicted;
++a later need re-encodes from the request's patches (bitwise the same).
++"""
++from __future__ import annotations
++
++import heapq
++from collections import OrderedDict
++
++import numpy as np
++
++from dsv41vl import ENC_ROWS_ALLOC, ENC_ROWS_TOTAL, GARBAGE0, SPAN_SLOTS
++
++
++class CacheInvariant(RuntimeError):
++    """The pinned rows plus the rows to encode exceed the allocatable rows (by construction this cannot happen)."""
++
++
++class EncCacheIndex:
++    def __init__(self, total: int = ENC_ROWS_TOTAL, alloc: int = ENC_ROWS_ALLOC):
++        assert alloc + SPAN_SLOTS <= total
++        self.total, self.alloc = total, alloc
++        self.free = list(range(alloc))  # a min-heap: the lowest free rows first (deterministic)
++        heapq.heapify(self.free)
++        self.rows = OrderedDict()  # key -> np.ndarray [L] int64 (LRU order: oldest first)
++        self.pins = {}  # key -> count (this sub-chunk)
++        self.evicted = set()  # keys evicted at some point (a later encode is a re-encode)
++        self.c = {"encodes": 0, "hits": 0, "evictions": 0, "reencodes": 0, "pinned_rows": 0, "pinned_peak": 0,
++                  "invariant": 0}
++
++    # ---- queries
++    def pinned_rows(self) -> int:
++        return sum(len(self.rows[k]) for k in self.pins)
++
++    def __contains__(self, key) -> bool:
++        return key in self.rows
++
++    # ---- the per-sub-chunk protocol
++    def pin_for(self, images) -> list:
++        """images: [(key, span_len)] the sub-chunk needs. Pins them all; allocates (evicting unpinned LRU entries)
++        those not cached. -> [(key, rows [L] int64, needs_encode)] in the given order. CacheInvariant (no state
++        change) when they cannot all be held."""
++        keys = []
++        for k, L in images:
++            if k not in keys:
++                keys.append(k)
++        need_new = sum(L for k, L in dict(images).items() if k not in self.rows)
++        held = sum(len(self.rows[k]) for k in keys if k in self.rows) + sum(
++            len(self.rows[k]) for k in self.pins if k not in keys)
++        if held + need_new > self.alloc:
++            self.c["invariant"] += 1
++            raise CacheInvariant(f"VL_CACHE_INVARIANT: {held} pinned + {need_new} new rows > {self.alloc}")
++        out = []
++        for k in keys:  # pin the cached ones first so the allocation below never evicts them
++            if k in self.rows:
++                self.pins[k] = self.pins.get(k, 0) + 1
++                self.rows.move_to_end(k)
++                self.c["hits"] += 1
++        lens = dict(images)
++        for k in keys:
++            if k in self.rows:
++                out.append((k, self.rows[k], False))
++                continue
++            L = lens[k]
++            while len(self.free) < L:
++                victim = next((v for v in self.rows if v not in self.pins), None)
++                if victim is None:  # unreachable after the held + need_new check
++                    self.c["invariant"] += 1
++                    raise CacheInvariant("VL_CACHE_INVARIANT: no unpinned entry to evict")
++                self._evict(victim)
++            r = np.asarray(sorted(heapq.heappop(self.free) for _ in range(L)), dtype=np.int64)
++            self.rows[k] = r
++            self.pins[k] = self.pins.get(k, 0) + 1
++            self.c["encodes"] += 1
++            if k in self.evicted:
++                self.c["reencodes"] += 1
++            out.append((k, r, True))
++        pr = self.pinned_rows()
++        self.c["pinned_rows"] = pr
++        self.c["pinned_peak"] = max(self.c["pinned_peak"], pr)
++        return out
++
++    def release_pins(self) -> None:
++        self.pins.clear()
++        self.c["pinned_rows"] = 0
++
++    def _evict(self, key) -> None:
++        r = self.rows.pop(key)
++        for x in r.tolist():
++            heapq.heappush(self.free, x)
++        self.evicted.add(key)
++        self.c["evictions"] += 1
++
++    def evict_unpinned(self) -> int:
++        """DSV41_VL_FAULT=evict_each_call / evict_each_subchunk: drop every unpinned entry."""
++        n = 0
++        for k in [k for k in self.rows if k not in self.pins]:
++            self._evict(k)
++            n += 1
++        return n
++
++    def clear(self) -> None:
++        self.__init__(self.total, self.alloc)
++
++    @staticmethod
++    def dst_rows(rows: np.ndarray) -> np.ndarray:
++        """vit_out's 1024 target rows: the span's rows, then slot j >= L -> garbage row GARBAGE0 + j (all distinct)."""
++        L = len(rows)
++        d = GARBAGE0 + np.arange(SPAN_SLOTS, dtype=np.int64)
++        d[:L] = rows
++        return d
+diff --git a/sglang_neuron/models/dsv41/dsv41vl/plan.py b/sglang_neuron/models/dsv41/dsv41vl/plan.py
+new file mode 100644
+index 0000000..f644f77
+--- /dev/null
++++ b/sglang_neuron/models/dsv41/dsv41vl/plan.py
+@@ -0,0 +1,179 @@
++# SPDX-License-Identifier: Apache-2.0
++"""MMPlan: a request's images as the prefill engine needs them, and its admission rules 1-9.
++
++Built once per request by the prefill host from req.multimodal_inputs.mm_items (SGLang: inclusive offsets, patches
++[N, 3, 14, 14] bf16, model_specific_data {n_vit_h, n_vit_w}, item.hash, item.padding_sequence(n)); every rank builds
++the same plan from the same metadata. The rules only read metadata and the feature's shape / dtype.
++"""
++from __future__ import annotations
++
++import math
++from dataclasses import dataclass, field
++
++import numpy as np
++
++from dsv41vl import IMAGE, IMAGE_END, IMAGE_NEW_LINE, IMAGE_START, PAD_ID, SPAN_SLOTS, VIT_BUCKETS
++
++
++class PlanError(ValueError):
++    def __init__(self, rule: int, msg: str):
++        super().__init__(f"image plan rule {rule}: {msg}")
++        self.rule = rule
++
++
++def token_types(n_llm_h: int, n_llm_w: int) -> np.ndarray:
++    """ref:image_processor.image_token_types: START, (IMAGE * w + NEWLINE) * h, END."""
++    t = [IMAGE_START] + ([IMAGE] * n_llm_w + [IMAGE_NEW_LINE]) * n_llm_h + [IMAGE_END]
++    return np.asarray(t, dtype=np.int8)
++
++
++@dataclass
++class MMImage:
++    ident: int  # the image identity hash (SGLang item.hash; patches-derived)
++    start: int  # inclusive span [start, end]
++    end: int
++    n_vit_h: int
++    n_vit_w: int
++    n_llm_h: int
++    n_llm_w: int
++    types: np.ndarray  # [end - start + 1] int8
++    feature: object  # torch [N, 3, 14, 14] bf16 (shared memory view); read only by the encoding rank's slice
++
++    @property
++    def n_patches(self) -> int:
++        return self.n_vit_h * self.n_vit_w
++
++    @property
++    def span_len(self) -> int:
++        return self.end - self.start + 1
++
++    @property
++    def key(self) -> tuple:
++        """The encoder cache key: identity and grid (the same identity always has the same grid)."""
++        return (int(self.ident), self.n_vit_h, self.n_vit_w)
++
++
++@dataclass
++class MMPlan:
++    P: int
++    images: list = field(default_factory=list)  # sorted by start, disjoint
++    _starts: np.ndarray = None
++    _ends: np.ndarray = None
++
++    def __post_init__(self):
++        self._starts = np.asarray([im.start for im in self.images], dtype=np.int64)
++        self._ends = np.asarray([im.end for im in self.images], dtype=np.int64)
++
++    def locate(self, pos: np.ndarray):
++        """pos [n] int -> (img [n] int64, k [n] int64): the image whose span holds the position and the row inside the
++        span; -1 / -1 outside every span (text rows, padding rows >= P)."""
++        pos = np.asarray(pos, dtype=np.int64)
++        if not self.images:
++            return np.full(pos.shape, -1, np.int64), np.full(pos.shape, -1, np.int64)
++        j = np.searchsorted(self._starts, pos, side="right") - 1
++        jc = np.clip(j, 0, None)
++        inside = (j >= 0) & (pos <= self._ends[jc]) & (pos < self.P)
++        img = np.where(inside, jc, -1)
++        k = np.where(inside, pos - self._starts[jc], -1)
++        return img, k
++
++    def overlapping(self, a: int, e: int) -> list:
++        """Indices of the images whose span meets [a, e)."""
++        return [i for i, im in enumerate(self.images) if im.start < e and im.end >= a]
++
++    def device_ids(self, ids: np.ndarray) -> np.ndarray:
++        """The ids the device sees: image positions PAD_ID, text unchanged; int64."""
++        d = np.asarray(ids, dtype=np.int64).copy()
++        for im in self.images:
++            d[im.start:min(im.end + 1, d.size)] = PAD_ID
++        return d
++
++    def image_mask(self, n: int) -> np.ndarray:
++        m = np.zeros(n, dtype=bool)
++        for im in self.images:
++            m[im.start:min(im.end + 1, n)] = True
++        return m
++
++
++def _modality_is_image(item) -> bool:
++    mod = getattr(item, "modality", None)
++    name = getattr(mod, "name", mod)
++    return str(name).upper().endswith("IMAGE")
++
++
++def _sglang_types():
++    try:
++        from sglang.srt.multimodal.deepseek_v41_image_processing import image_token_types
++        return lambda lh, lw: np.asarray(image_token_types(lh, lw), dtype=np.int64)
++    except Exception:  # noqa: BLE001 (CPU tests without SGLang: the local copy of the same layout)
++        return None
++
++
++def build(mm_items, ids, P: int, vocab: int, max_bucket: int = VIT_BUCKETS[-1], types_fn="sglang") -> MMPlan:
++    """The 9 admission rules (PlanError(rule) on the first violation). ids: SGLang's padded origin_input_ids
++    (int64, image positions hold the item's 4-value sentinel cycle). Rule 9 compares the span's token types with the
++    processor's own image_token_types (types_fn; default SGLang's), so a processor whose layout differs from the
++    engine's is refused rather than served with the separators in the wrong rows."""
++    import torch
++    if types_fn == "sglang":
++        types_fn = _sglang_types()
++
++    ids = np.asarray(ids, dtype=np.int64)
++    if ids.size != P:
++        raise PlanError(2, f"prompt length {ids.size} != P {P}")
++    spans = []
++    for i, it in enumerate(mm_items or []):
++        if not _modality_is_image(it):  # 1
++            raise PlanError(1, f"item {i}: modality {getattr(it, 'modality', None)} is not IMAGE")
++        offs = list(getattr(it, "offsets", None) or [])
++        if len(offs) != 1:
++            raise PlanError(1, f"item {i}: {len(offs)} offset intervals, need exactly 1")
++        start, end = (int(x) for x in offs[0])
++        if not (0 <= start <= end < P):  # 2
++            raise PlanError(2, f"item {i}: span [{start}, {end}] not inside the prompt [0, {P})")
++        spans.append((start, end))
++    for (s0, e0), (s1, e1) in zip(spans, spans[1:]):  # 4 (before the per-item sentinel check: an overlap rewrites ids)
++        if not s0 < s1 or not e0 < s1:
++            raise PlanError(4, f"spans [{s0}, {e0}] and [{s1}, {e1}] are not increasing and disjoint")
++    imgs = []
++    for i, it in enumerate(mm_items or []):
++        start, end = spans[i]
++        md = getattr(it, "model_specific_data", None) or {}
++        try:
++            h, w = int(md["n_vit_h"]), int(md["n_vit_w"])
++        except Exception:  # noqa: BLE001
++            raise PlanError(6, f"item {i}: n_vit_h / n_vit_w missing")
++        if h < 1 or w < 1:  # 6
++            raise PlanError(6, f"item {i}: grid {h}x{w}")
++        lh, lw = math.ceil(h / 3), math.ceil(w / 3)
++        if md.get("n_llm_h") is not None and int(md["n_llm_h"]) != lh:
++            raise PlanError(6, f"item {i}: n_llm_h {md['n_llm_h']} != ceil({h} / 3)")
++        if md.get("n_llm_w") is not None and int(md["n_llm_w"]) != lw:
++            raise PlanError(6, f"item {i}: n_llm_w {md['n_llm_w']} != ceil({w} / 3)")
++        L = end - start + 1
++        need = lh * (lw + 1) + 2
++        if L != need or L > SPAN_SLOTS:  # 3
++            raise PlanError(3, f"item {i}: span length {L}, the {h}x{w} grid needs {need} (<= {SPAN_SLOTS})")
++        feat = getattr(it, "feature", None)
++        if not isinstance(feat, torch.Tensor) or feat.dtype != torch.bfloat16:  # 5
++            raise PlanError(5, f"item {i}: feature dtype {getattr(feat, 'dtype', type(feat))}, need bfloat16")
++        if tuple(feat.shape) != (h * w, 3, 14, 14):
++            raise PlanError(5, f"item {i}: feature shape {tuple(feat.shape)}, need {(h * w, 3, 14, 14)}")
++        if h * w > max_bucket:  # 7
++            raise PlanError(7, f"item {i}: {h * w} patches > the largest ViT bucket {max_bucket}")
++        seq = np.asarray(it.padding_sequence(L), dtype=np.int64)
++        if seq.shape != (L,) or not np.array_equal(ids[start:end + 1], seq):  # 8
++            raise PlanError(8, f"item {i}: the prompt's span [{start}, {end}] is not the item's sentinel sequence")
++        types = token_types(lh, lw)
++        ref = types if types_fn is None else np.asarray(types_fn(lh, lw), dtype=np.int64)
++        if types.size != L or ref.shape != types.shape or not np.array_equal(ref, types.astype(np.int64)):  # 9
++            raise PlanError(9, f"item {i}: the processor's token types ({ref.size}) are not the engine's layout "
++                               f"({types.size}) for a span of {L}")
++        imgs.append(MMImage(int(getattr(it, "hash", 0) or 0), start, end, h, w, lh, lw, types, feat))
++    plan = MMPlan(P, imgs)
++    outside = ~plan.image_mask(P)
++    if outside.any() and int(ids[outside].max(initial=0)) >= vocab:  # 8 (outside the spans)
++        raise PlanError(8, "a token id >= vocab_size outside the image spans")
++    if outside.any() and int(ids[outside].min(initial=0)) < 0:
++        raise PlanError(8, "a negative token id outside the image spans")
++    return plan
+diff --git a/sglang_neuron/models/dsv41/dsv41vl/vit.py b/sglang_neuron/models/dsv41/dsv41vl/vit.py
+new file mode 100644
+index 0000000..51812d9
+--- /dev/null
++++ b/sglang_neuron/models/dsv41/dsv41vl/vit.py
+@@ -0,0 +1,298 @@
++# SPDX-License-Identifier: Apache-2.0
++"""The 1214 ViT (32 blocks) + aligner on the prefill engine's 64 ranks, TP4 x CP16.
++
++Rank r = 4 c + t: CP index c holds the patch rows [c B/16, (c+1) B/16) of the bucket B; the 4 TP ranks of that chip
++hold the same residual rows and split the heads (4 of 16) and the MLP / aligner intermediate (1/4 each). Per layer: one
++CP16 all-gather of K and of V, two TP4 fp32 all-reduces (attention out, MLP out). Patch embed: replicated weights,
++every rank computes its CP segment's full [B/16, 1024] (no collective). The programs hold no rank-derived Python
++constant: every per-rank quantity (the rank's patch rows, RoPE rows, aligner gather rows, span sources, cache target
++rows, the real patch count) is a host-uploaded tensor and the weights are the rank's shards.
++
++Programs (3 a bucket, names frozen: const.vit_program_names): vit_emb{B} (patch embed), vit_grp{B} (8 blocks, run 4
++times with the group's stacked weights as inputs), vit_out{B} (final norm, aligner, span rows into the encoder cache).
++
++Rounding points as the reference (ref:vision.py, bf16 model): RMSNorm fp32 math -> bf16; linear+bias -> bf16; RoPE fp32
++-> bf16; SDPA (scale 1/8, bidirectional); row-split linears as fp32 partial sums, TP all-reduce, + bias, -> bf16.
++"""
++from __future__ import annotations
++
++import math
++
++import numpy as np
++import torch
++import torch.nn.functional as F
++
++from dsv41vl import CP, DOWN, IMAGE, IMAGE_END, IMAGE_NEW_LINE, IMAGE_START, SPAN_SLOTS, TP, VIT_BUCKETS
++
++DIM, HEADS, HD, INTER, NL, GROUP = 1024, 16, 64, 2816, 32, 8
++HPR = HEADS // TP  # heads a rank: 4
++IPR = INTER // TP  # MLP intermediate a rank: 704
++EPS = 1e-6
++SCALE = 0.125  # 1 / sqrt(64): SDPA's default; applied once, by flash_attention (q is not pre-scaled)
++ROPE_DIM, ROPE_THETA = HD // 2, 10000.0
++SLOTS_PER_CP = SPAN_SLOTS // CP  # 64 aligner slots a CP segment
++SEP_START, SEP_NEWLINE, SEP_END = SPAN_SLOTS, SPAN_SLOTS + 1, SPAN_SLOTS + 2  # rows of [slots; start; newline; end]
++
++
++def qpad(bc: int) -> int:
++    return -(-bc // 128) * 128
++
++
++# ---------------------------------------------------------------- weights -----------------------------------------
++def shard_weights(get, t: int, device=None) -> dict:
++    """This TP coordinate's ViT + aligner shards (get(name) -> the checkpoint tensor). Every Linear is used through
++    F.linear with the checkpoint's [out, in] layout (no transpose): [in, out] shapes are the
++    x @ W reading of the same shards."""
++    bf = lambda x: x.to(torch.bfloat16).contiguous()  # noqa: E731
++    f32 = lambda x: x.float().contiguous()  # noqa: E731
++    W = {"pe_w": bf(get("vision.patch_embed.proj.weight")),  # [1024, 588] replicated
++         "pe_b": bf(get("vision.patch_embed.proj.bias")),
++         "nf": f32(get("vision.norm.weight"))}
++    qs = slice(t * HPR * HD, (t + 1) * HPR * HD)
++    per = {k: [] for k in ("n1", "qkv_w", "qkv_b", "wo_w", "wo_b", "n2", "w1_w", "w2_w")}
++    for i in range(NL):
++        p = f"vision.blocks.{i}."
++        qkv_w, qkv_b = get(p + "attn.wqkv.weight"), get(p + "attn.wqkv.bias")  # [3072, 1024], [3072]
++        rows = [slice(j * DIM + qs.start, j * DIM + qs.stop) for j in range(3)]  # q, k, v rows of heads 4t..4t+3
++        per["qkv_w"].append(bf(torch.cat([qkv_w[r] for r in rows], 0)))  # [768, 1024]
++        per["qkv_b"].append(bf(torch.cat([qkv_b[r] for r in rows], 0)))  # [768]
++        per["wo_w"].append(bf(get(p + "attn.wo.weight")[:, qs]))  # [1024, 256]: the rank's input columns
++        per["wo_b"].append(bf(get(p + "attn.wo.bias")))  # replicated, added once after the all-reduce
++        w1 = get(p + "mlp.w1.weight")  # [5632, 1024]: gate rows 0..2815, up rows 2816..5631
++        per["w1_w"].append(bf(torch.cat([w1[t * IPR:(t + 1) * IPR], w1[INTER + t * IPR:INTER + (t + 1) * IPR]], 0)))
++        per["w2_w"].append(bf(get(p + "mlp.w2.weight")[:, t * IPR:(t + 1) * IPR]))  # [1024, 704]
++        per["n1"].append(f32(get(p + "norm1.weight")))
++        per["n2"].append(f32(get(p + "norm2.weight")))
++    W["groups"] = [{k: torch.stack(v[g * GROUP:(g + 1) * GROUP]) for k, v in per.items()} for g in range(NL // GROUP)]
++    A = 5120 // TP  # aligner intermediate a rank: 1280
++    W["a1_w"] = bf(get("aligner.w1.weight")[t * A:(t + 1) * A])  # [1280, 9216]
++    W["a1_b"] = bf(get("aligner.w1.bias")[t * A:(t + 1) * A])
++    W["a2_w"] = bf(get("aligner.w2.weight")[:, t * A:(t + 1) * A])  # [5120, 1280]
++    W["a2_b"] = bf(get("aligner.w2.bias"))
++    W["sep"] = bf(torch.stack([get("image_start"), get("image_newline"), get("image_end")]))  # [3, 5120]
++    if device is not None:
++        W = _to(W, device)
++    return W
++
++
++def _to(W, device):
++    if isinstance(W, dict):
++        return {k: _to(v, device) for k, v in W.items()}
++    if isinstance(W, list):
++        return [_to(v, device) for v in W]
++    return W.to(device)
++
++
++GROUP_KEYS = ("n1", "qkv_w", "qkv_b", "wo_w", "wo_b", "n2", "w1_w", "w2_w")
++
++
++# ---------------------------------------------------------------- host inputs -------------------------------------
++_ROPE = {}
++
++
++def vision_cos_sin(n_h: int, n_w: int):
++    """ref:vision.get_vision_cos_sin (dim 32, theta 10000), [N, 32] fp32 each (the same ops)."""
++    k = (n_h, n_w)
++    if k not in _ROPE:
++        dim = ROPE_DIM
++        inv_freq = 1.0 / (ROPE_THETA ** (torch.arange(0, dim, 2, dtype=torch.float32) / dim))
++        hpos = torch.arange(n_h).unsqueeze(1).expand(n_h, n_w)
++        wpos = torch.arange(n_w).unsqueeze(0).expand(n_h, n_w)
++        freqs = torch.stack([hpos, wpos], dim=-1).reshape(-1, 2, 1).float() * inv_freq
++        freqs = freqs.flatten(1)
++        _ROPE[k] = (freqs.cos().contiguous(), freqs.sin().contiguous())
++        while len(_ROPE) > 64:
++            _ROPE.pop(next(iter(_ROPE)))
++    return _ROPE[k]
++
++
++_GRID = {}
++
++
++def _grid_parts(n_h: int, n_w: int, B: int, c: int):
++    """Content-independent per-rank inputs of a grid (cached): rope rows, aligner gather rows, span sources."""
++    key = (n_h, n_w, B, c)
++    if key in _GRID:
++        return _GRID[key]
++    N, Bc = n_h * n_w, B // CP
++    lo = c * Bc
++    nv = max(0, min(N - lo, Bc))
++    cos, sin = vision_cos_sin(n_h, n_w)
++    rc = torch.zeros(Bc, ROPE_DIM, dtype=torch.float32)
++    rs = torch.zeros(Bc, ROPE_DIM, dtype=torch.float32)
++    if nv:
++        rc[:nv], rs[:nv] = cos[lo:lo + nv], sin[lo:lo + nv]
++    lh, lw = math.ceil(n_h / DOWN), math.ceil(n_w / DOWN)
++    aidx = np.full((SLOTS_PER_CP, DOWN * DOWN), B, dtype=np.int64)  # B: the zero row appended after the B rows
++    for j in range(SLOTS_PER_CP):
++        s = c * SLOTS_PER_CP + j
++        if s >= lh * lw:
++            continue
++        i, jj = divmod(s, lw)
++        for ky in range(DOWN):
++            for kx in range(DOWN):
++                r, q = DOWN * i + ky, DOWN * jj + kx
++                if r < n_h and q < n_w:
++                    aidx[j, ky * DOWN + kx] = r * n_w + q
++    from dsv41vl.plan import token_types
++    types = token_types(lh, lw)
++    src = np.full(SPAN_SLOTS, SEP_START, dtype=np.int64)
++    m = 0
++    for k, ty in enumerate(types.tolist()):
++        if ty == IMAGE:
++            src[k] = m
++            m += 1
++        else:
++            src[k] = {IMAGE_START: SEP_START, IMAGE_NEW_LINE: SEP_NEWLINE, IMAGE_END: SEP_END}[ty]
++    out = (rc, rs, torch.from_numpy(aidx), torch.from_numpy(src), nv, len(types))
++    _GRID[key] = out
++    while len(_GRID) > 256:
++        _GRID.pop(next(iter(_GRID)))
++    return out
++
++
++def host_inputs(img, B: int, rank: int, dst_rows: np.ndarray) -> dict:
++    """This rank's small inputs to encode one image in bucket B (CPU tensors; uploaded before the call's first program).
++    img: plan.MMImage (feature [N, 3, 14, 14] bf16)."""
++    c = rank // TP
++    N, Bc = img.n_patches, B // CP
++    rc, rs, aidx, src, nv, L = _grid_parts(img.n_vit_h, img.n_vit_w, B, c)
++    p = torch.zeros(Bc, 3 * 14 * 14, dtype=torch.bfloat16)
++    if nv:
++        lo = c * Bc
++        p[:nv] = img.feature.reshape(N, -1)[lo:lo + nv]
++    Qp = qpad(Bc)
++    return {"p": p, "cos": rc, "sin": rs,
++            "bmin": torch.zeros(HPR, Qp, 1, dtype=torch.int32),
++            "bmax": torch.full((HPR, Qp, 1), N, dtype=torch.int32),
++            "aidx": aidx, "src": src, "dst": torch.from_numpy(np.ascontiguousarray(dst_rows, dtype=np.int64))}
++
++
++# ---------------------------------------------------------------- graph functions ---------------------------------
++def tp_sum(comm, x):
++    return x if comm.single else comm._reduce(comm.tp_pg, x)
++
++
++def cp_gather(comm, x):
++    return x if comm.single else comm.cp_gather(x, 0)
++
++
++def _rms(x, w):
++    xf = x.float()
++    return (w * (xf * torch.rsqrt(xf.square().mean(-1, keepdim=True) + EPS))).to(torch.bfloat16)
++
++
++def _rot(x, cos, sin):
++    """ref:vision.apply_rotary on [n, heads, 64] bf16 with cos / sin [n, 32] fp32 (broadcast over heads)."""
++    c, s = cos.unsqueeze(1), sin.unsqueeze(1)
++    x1, x2 = x.float().chunk(2, dim=-1)
++    return torch.cat([x1 * c - x2 * s, x2 * c + x1 * s], dim=-1).to(torch.bfloat16)
++
++
++def attention(q, k, v, bmin, bmax):
++    """The one allowed call form: q [4, Qp, 64] (not pre-scaled), k / v [4, B, 64] -> [4, Qp, 64]."""
++    from sglang_neuron.diffusion.vn.functional.attention.attention_cte import flash_attention
++    return flash_attention(q, k, v, scale=SCALE, causal_mask=False, tp_q=True, tp_k=True, tp_out=False,
++                           bound_min=bmin, bound_max=bmax)
++
++
++def emb_fn(pe_w, pe_b, p):
++    """vit_emb{B}: [Bc, 588] bf16 -> x0 [Bc, 1024] (F.linear with the [1024, 588] weight, as nn.Linear: bf16 values,
++    returned as fp32, the dtype of the residual stream every vit_grp program takes)."""
++    return F.linear(p, pe_w, pe_b).float()
++
++
++def block(comm, x, cos, sin, bmin, bmax, n1, qkv_w, qkv_b, wo_w, wo_b, n2, w1_w, w2_w, attn_fn=attention, dump=None):
++    Bc = x.shape[0]
++    h = _rms(x, n1)
++    qkv = F.linear(h, qkv_w, qkv_b)  # [Bc, 768] = q | k | v of this rank's 4 heads
++    q, k, v = qkv.view(Bc, 3, HPR, HD).unbind(1)
++    q, k = _rot(q, cos, sin), _rot(k, cos, sin)
++    ka = cp_gather(comm, k.contiguous())  # [B, 4, 64]: CP order = row order
++    va = cp_gather(comm, v.contiguous())
++    Qp = bmin.shape[1]
++    qh = F.pad(q.transpose(0, 1), (0, 0, 0, Qp - Bc))  # [4, Qp, 64], padding rows zero (outputs dropped)
++    kh, vh = ka.transpose(0, 1).contiguous(), va.transpose(0, 1).contiguous()
++    o = attn_fn(qh, kh, vh, bmin, bmax)
++    if dump is not None:
++        dump.extend([qh, kh, vh, o])
++    o = o[:, :Bc].transpose(0, 1).reshape(Bc, HPR * HD)
++    a = tp_sum(comm, F.linear(o.float(), wo_w.float()))  # fp32 partial sums over this rank's heads
++    x = x + (a + wo_b.float())  # fp32 residual stream (R <= 0.85 on the 12 images, CPU emulation)
++    h2 = _rms(x, n2)
++    gu = F.linear(h2, w1_w)  # [Bc, 1408] = gate | up of this rank's 704 columns
++    g, u = gu[:, :IPR], gu[:, IPR:]
++    m = tp_sum(comm, F.linear((F.silu(g) * u).float(), w2_w.float()))
++    return x + m
++
++
++def grp_fn(comm, x, cos, sin, bmin, bmax, Wg, attn_fn=attention, dump=None):
++    """vit_grp{B}: 8 blocks; Wg: the group's stacked weights ([8, ...] each, GROUP_KEYS)."""
++    for j in range(GROUP):
++        x = block(comm, x, cos, sin, bmin, bmax, *[Wg[k][j] for k in GROUP_KEYS], attn_fn=attn_fn,
++                  dump=dump if j == 0 else None)
++    return x
++
++
++def out_fn(comm, x, nf, a1_w, a1_b, a2_w, a2_b, sep, aidx, src, dst, enc):
++    """vit_out{B}: final norm, aligner on this CP segment's 64 slots, span rows -> enc[dst] (in place).
++    Returns the span [1024, 5120] bf16 (the cache's new rows; the dump switch reads it)."""
++    xf = _rms(x, nf)
++    xa = cp_gather(comm, xf)  # [B, 1024]
++    xe = torch.cat([xa, torch.zeros(1, DIM, dtype=xa.dtype, device=xa.device)], 0)  # row B: zeros
++    g = xe.index_select(0, aidx.reshape(-1)).view(SLOTS_PER_CP, DOWN * DOWN, DIM).transpose(1, 2).reshape(
++        SLOTS_PER_CP, DIM * DOWN * DOWN)  # F.unfold order: channel outer, 3x3 inner
++    y1 = F.gelu(F.linear(g, a1_w, a1_b))
++    y2 = (tp_sum(comm, F.linear(y1.float(), a2_w.float())) + a2_b.float()).to(torch.bfloat16)  # [64, 5120]
++    slots = cp_gather(comm, y2)  # [1024, 5120] in slot order
++    span = torch.cat([slots, sep], 0).index_select(0, src)  # [1024, 5120]
++    enc.index_copy_(0, dst, span)
++    return span
++
++
++# ---------------------------------------------------------------- engine side -------------------------------------
++def init(eng):
++    """Load this rank's shards and allocate the encoder cache (DSV41_VL=1, prefill engine)."""
++    import time
++
++    from dsv41vl import ENC_ROWS_ALLOC, ENC_ROWS_TOTAL
++    from dsv41vl.encache import EncCacheIndex
++    t0 = time.time()
++    b = eng.base
++    eng._vit = shard_weights(lambda n: b.ck.get(n), eng.t, eng.dev)
++    eng._enc = torch.zeros(ENC_ROWS_TOTAL, 5120, dtype=torch.bfloat16).to(eng.dev)  # host zeros + copy: no device program before the VL warm-up
++    eng._enc_ix = EncCacheIndex()
++    if eng.rank == 0:
++        eng.log(f"DSV41_VL: ViT + aligner shards loaded in {time.time() - t0:.0f} s; encoder cache rows total "
++                f"{ENC_ROWS_TOTAL} alloc {ENC_ROWS_ALLOC}; ViT buckets {VIT_BUCKETS}")
++
++
++def encode(eng, img, inp, rids) -> None:
++    """Issue the 6 executions of one image (inp: this image's device inputs)."""
++    from dsv41vl import ON, event
++    b, comm, W = eng.base, eng.comm, eng._vit
++    B = inp["B"]
++    x = x0 = b._run(f"vit_emb{B}", emb_fn, W["pe_w"], W["pe_b"], inp["p"])
++    if eng.rank == 0 and ON:
++        event("VIT_EXEC", B, f"vit_emb{B}", rids)
++    dump = getattr(eng, "_vl_dump_attn", None)
++    for g in range(NL // GROUP):
++        Wg = W["groups"][g]
++        if dump is not None and g == 0:  # DSV41_VL_DUMP_ATTN (release_dbg): layer 0's attention in/out as outputs
++            x, *ad = b._run(f"vit_grp{B}_dbg", lambda x_, c_, s_, b0, b1, Wg_: (lambda d: (grp_fn(
++                comm, x_, c_, s_, b0, b1, Wg_, dump=d), *d))([]), x, inp["cos"], inp["sin"], inp["bmin"],
++                inp["bmax"], Wg)
++            dump(img, B, ad)
++        else:
++            x = b._run(f"vit_grp{B}", lambda x_, c_, s_, b0, b1, Wg_: grp_fn(comm, x_, c_, s_, b0, b1, Wg_), x,
++                       inp["cos"], inp["sin"], inp["bmin"], inp["bmax"], Wg)
++        if eng.rank == 0 and ON:
++            event("VIT_EXEC", B, f"vit_grp{B}", rids)
++    span = b._run(f"vit_out{B}", lambda *a: out_fn(comm, *a), x, W["nf"], W["a1_w"], W["a1_b"], W["a2_w"],
++                  W["a2_b"], W["sep"], inp["aidx"], inp["src"], inp["dst"], eng._enc)
++    if eng.rank == 0 and ON:
++        event("VIT_EXEC", B, f"vit_out{B}", rids)
++    sd = getattr(eng, "_vl_dump_span", None)
++    if sd is not None:  # DSV41_VL_DUMP_SPAN: the span rows and vit_emb's output read back (no program change)
++        sd(img, B, span, x0)
++    return span
+diff --git a/sglang_neuron/models/dsv41/dsv41vl/vlprog.py b/sglang_neuron/models/dsv41/dsv41vl/vlprog.py
+new file mode 100644
+index 0000000..3b0d988
+--- /dev/null
++++ b/sglang_neuron/models/dsv41/dsv41vl/vlprog.py
+@@ -0,0 +1,582 @@
++# SPDX-License-Identifier: Apache-2.0
++"""The VL side of a dsv41cp engine call.
++
++CallPlan(eng, mm, ids, S, P, is_last, chunks, rid) is built at the start of a call of a request with images, before
++the call's first program: it plans every sub-chunk's encoder-cache pins / encodes / evictions (identical on every rank:
++the same host state and the same calls), uploads every small input of the call (the ViT inputs of the images to encode,
++each VL sub-chunk's e2_vrow / e2_vlm, the tail mask) and keeps the device ids (image positions -> PAD_ID).
++Per sub-chunk the engine asks vl_at(s0): a sub-chunk whose computed rows [s0, min(s0 + nb, P)) meet an image span runs
++subchunk() (the ViT for its not-cached images, then the _vl encoder programs); any other sub-chunk runs today's programs
++on the device ids. The tail runs the _vl group programs when its rows meet a span (run_tail).
++
++The VL programs are today's code plus three kinds of ops (h0's where from the cache, the FFN's second route + where,
++the new inputs), all of which only change image rows; text sub-chunks get no new st key.
++"""
++from __future__ import annotations
++
++import json
++import os
++import time
++
++import numpy as np
++import torch
++
++from dsv41vl import ON, PAD_ID, bucket_of, event
++from dsv41vl import vit as V
++from dsv41vl.encache import CacheInvariant, EncCacheIndex
++
++FAULT = os.environ.get("DSV41_VL_FAULT", "")
++FAULTS = ("", "evict_each_call", "evict_each_subchunk", "bad_plan")
++
++
++def _dump_dir(name):
++    d = os.environ.get(name, "")
++    if d:
++        os.makedirs(d, exist_ok=True)
++    return d or None
++
++
++# ---------------------------------------------------------------- init ---------------------------------------------
++def init(eng) -> None:
++    """DSV41_VL=1 on the prefill engine: ViT shards + encoder cache (vit.init), bias_vl (its own dict, not in W[L])."""
++    from dsv41cp import enc2 as E2
++    if not E2.ON:
++        raise RuntimeError("DSV41_VL=1 needs ENC2 (DSV41CP_ENC2=1, the release default)")
++    if not E2.L20IN:
++        raise RuntimeError("DSV41_VL=1 needs the folded L20 records (DSV41CP_ENC2_L20IN=1, the release default)")
++    if FAULT not in FAULTS:
++        raise RuntimeError(f"DSV41_VL_FAULT={FAULT}: one of {FAULTS[1:]}")
++    from dsv41vl import force_bucket
++    force_bucket()  # refuses a bucket outside VIT_BUCKETS at start
++    V.init(eng)
++    ck = eng.base.ck
++    bv = {L: ck.get(f"layers.{L}.ffn.gate.bias_vl").float() for L in range(eng.nL)}
++    dev = eng.dev
++    st = lambda Ls: torch.stack([bv[L] for L in Ls]).contiguous().to(dev)  # noqa: E731
++    eng._bvl = {"pre": st([0, 1]), "g": [st(range(2, 8)), st(range(8, 14)), st(range(14, 20))]}
++    if eng.nL >= 40:  # one [b - a, E] slice per tail group, an input of its program (several groups share a NEFF)
++        from dsv41cp import tail as T
++        eng._bvl["tail_g"] = [st(range(a, b)) for a, b in T.TAIL_GROUPS]
++    eng._vl_calls = 0
++    eng._vl_ctr = {"vl_exec": 0, "vit_exec": 0}
++    eng._vl_pending = set()
++    eng._vl_ran = set()
++    eng._vl_dump_span = _span_dumper(eng) if _dump_dir("DSV41_VL_DUMP_SPAN") else None
++    eng._vl_dump_attn = _attn_dumper(eng) if _dump_dir("DSV41_VL_DUMP_ATTN") else None
++    eng._vl_route_dir = _dump_dir("DSV41_VL_ROUTE_DUMP")
++    eng._vl_inject = os.environ.get("DSV41_VL_INJECT") or None
++    if eng.rank == 0:
++        eng.log(f"DSV41_VL on: bias_vl of {eng.nL} layers; fault {FAULT or 'none'}; dumps span "
++                f"{bool(eng._vl_dump_span)} attn {bool(eng._vl_dump_attn)} route {bool(eng._vl_route_dir)}")
++
++
++def _dump_ranks(eng) -> bool:
++    return eng.rank == 0 or os.environ.get("DSV41_VL_DUMP_RANKS", "") == "all"
++
++
++def _save_bf16(path, t):
++    np.save(path, t.detach().cpu().to(torch.bfloat16).contiguous().view(torch.int16).numpy())  # (fp32 x0: exact)
++
++
++def _span_dumper(eng):
++    d = os.environ["DSV41_VL_DUMP_SPAN"]
++
++    def dump(img, B, span, x0):
++        if not _dump_ranks(eng):
++            return
++        tag = f"{int(img.ident) & ((1 << 63) - 1):x}_{img.n_vit_h}x{img.n_vit_w}_B{B}_r{eng.rank:02d}"
++        _save_bf16(os.path.join(d, f"span_{tag}.npy"), span[:img.span_len])
++        _save_bf16(os.path.join(d, f"emb_{tag}.npy"), x0)
++    return dump
++
++
++def _attn_dumper(eng):
++    d = os.environ["DSV41_VL_DUMP_ATTN"]
++
++    def dump(img, B, ad):
++        if not _dump_ranks(eng):
++            return
++        tag = f"{int(img.ident) & ((1 << 63) - 1):x}_{img.n_vit_h}x{img.n_vit_w}_B{B}_r{eng.rank:02d}"
++        for nm, t in zip(("q", "k", "v", "o"), ad):
++            _save_bf16(os.path.join(d, f"attn0_{nm}_{tag}.npy"), t)
++    return dump
++
++
++def counters(eng) -> dict:
++    c = dict(eng._enc_ix.c)
++    c.update(eng._vl_ctr)
++    return c
++
++
++def log_counters(eng, why: str) -> None:
++    if eng.rank == 0:
++        print("VL_COUNTERS " + json.dumps({"why": why, **counters(eng)}), flush=True)
++
++
++# ---------------------------------------------------------------- the call plan ------------------------------------
++class CallPlan:
++    def __init__(self, eng, mm, ids, S: int, P: int, is_last: bool, chunks, rid):
++        from dsv41cp import enc2 as E2
++        from dsv41cp import layout as L
++        self.eng, self.mm, self.P, self.rid, self.S, self.last = eng, mm, P, str(rid), S, bool(is_last)
++        self.uses = 0  # image pins of this call (cache hits + encodes)
++        self.dev_ids = mm.device_ids(np.asarray(ids, dtype=np.int64))
++        ix = eng._enc_ix
++        for k in list(eng._vl_pending):  # entries planned by a call that did not finish: never encoded
++            if k in ix.rows:
++                ix._evict(k)
++        eng._vl_pending = set()
++        eng._vl_calls += 1
++        if FAULT == "evict_each_call":
++            ix.evict_unpinned()
++        dv = lambda x: x.to(eng.dev)  # noqa: E731
++        self.sub = {}
++        new = []
++        try:
++            for s0, nb in chunks:
++                if FAULT == "evict_each_subchunk":
++                    ix.evict_unpinned()
++                a, e = s0, min(s0 + nb, P)  # the rows the programs compute
++                idx = mm.overlapping(a, e)
++                if not idx:
++                    continue
++                got = ix.pin_for([(mm.images[i].key, mm.images[i].span_len) for i in idx])
++                self.uses += len(got)
++                rows = {k: r for k, r, _ in got}
++                encs = []
++                for k, r, need in got:
++                    if need:
++                        img = next(mm.images[i] for i in idx if mm.images[i].key == k)
++                        B = bucket_of(img.n_patches)
++                        inp = V.host_inputs(img, B, eng.rank, EncCacheIndex.dst_rows(r))
++                        inp = {n: dv(t) for n, t in inp.items()}
++                        inp["B"] = B
++                        encs.append((img, inp))
++                        new.append(k)
++                R = nb // L.WORLD
++                pos = s0 + E2.world_off(nb)[eng.rank * R:(eng.rank + 1) * R]
++                im, kk = mm.locate(pos)
++                # rows >= this call's P are padding, also in a non-final call whose sub-chunk ends past
++                # P_call while the prompt goes on (mm.locate only excludes >= the whole prompt's P)
++                im, kk = np.where(pos < P, im, -1), np.where(pos < P, kk, -1)
++                vrow = np.full(R, -1, dtype=np.int32)
++                for j in np.flatnonzero(im >= 0).tolist():
++                    vrow[j] = int(rows[mm.images[int(im[j])].key][int(kk[j])])
++                vlm = im >= 0
++                ix.release_pins()  # pins live for one sub-chunk (its cp_e2pre*_vl reads before any later write)
++                self.sub[s0] = {"encodes": encs, "vrow": torch.from_numpy(vrow), "vlm": torch.from_numpy(vlm),
++                                "vrow_np": vrow, "vlm_np": vlm, "pos": pos}
++        except CacheInvariant:
++            ix.release_pins()
++            for k in new:
++                if k in ix.rows:
++                    ix._evict(k)
++            if eng.rank == 0:
++                eng.log(f"VL_CACHE_INVARIANT {self.rid}: {ix.c}")
++            raise
++        eng._vl_pending = set(new)
++        self.tail_vl = False
++        if is_last:
++            from dsv41cp import btail
++            from dsv41cp import tail as T
++            T0, n = T.tail_plan(P)
++            if mm.overlapping(T0, min(T0 + n, P)):
++                lay = btail.layout(n, L.BLOCK, T0)
++                tpos = T0 + np.asarray(lay.res_off[eng.rank], dtype=np.int64)
++                ti, _ = mm.locate(tpos)
++                self.tail_vl = True
++                self.vlm_tail = dv(torch.from_numpy((ti >= 0) & (tpos < P)))
++        for s in self.sub.values():
++            s["vrow"], s["vlm"] = dv(s["vrow"]), dv(s["vlm"])
++
++    def vl_at(self, s0: int) -> bool:
++        return s0 in self.sub
++
++    def add_rows(self, eng, st: dict, s0: int, nb: int) -> None:
++        """A VL sub-chunk's host rows: e2_vrow / e2_vlm, and e2_emask 0 on its image rows."""
++        s = self.sub.get(s0)
++        if s is None:
++            return
++        st["e2_vrow"], st["e2_vlm"] = torch.from_numpy(s["vrow_np"]), torch.from_numpy(s["vlm_np"])  # host copies (no D2H)
++        em = st["e2_emask"].clone()
++        em[torch.from_numpy(s["vlm_np"])] = 0
++        st["e2_emask"] = em
++
++    def commit(self) -> None:
++        if self.eng.rank == 0:  # one line an image request's engine call (image uses; the chunk completion times)
++            event("VL_CALL_DONE", self.rid, self.S, self.P, int(self.last), self.uses, len(self.eng._vl_pending))
++        self.eng._vl_pending = set()
++        if self.eng._vl_calls % 64 == 0:
++            log_counters(self.eng, "calls")
++
++    # ---- execution
++    def subchunk(self, eng, nb, cp, pc, st, ints, std, s0):
++        s = self.sub[s0]
++        std["e2_vrow"], std["e2_vlm"] = s["vrow"], s["vlm"]  # (already on the device)
++        rids = self.rid
++        for img, inp in s["encodes"]:
++            if eng._vl_inject:
++                _inject(eng, img, inp)
++            else:
++                V.encode(eng, img, inp, rids)
++                eng._vl_ctr["vit_exec"] += 6
++            eng._vl_ran.update({f"vit_emb{inp['B']}", f"vit_grp{inp['B']}", f"vit_out{inp['B']}"})
++        out = _subchunk_vl(eng, nb, cp, pc, st, ints, std, rids)
++        log_counters(eng, "vl_subchunk")
++        return out
++
++    def egcheck(self, eng, st, s0, nb, P):
++        return egcheck_vl(eng, self, st, s0, nb, P)
++
++    def run_tail(self, W, Wm, cfg, comm, kern, t, h, pre, st, cmp1, idx1, *, ctx_pages, pieces=1, ffn=None, run=None,
++                 streams=True, gathered=False):
++        from dsv41cp import tail as T
++        eng = self.eng
++        side = []
++        route_dump = eng._vl_route_dir is not None
++        grp = [0, T.TAIL_GROUPS[0][0]]  # [the next tail group's index, the running group's first layer]
++
++        def ffn_vl(W_, L_, cfg_, h_, pre_, st_, comm_, kern_, t_):
++            # bias_vl row j = the layer's place in its group: the groups that share one program (NEFF) trace
++            # the same index constants 0..n-1 and each call's input slice holds its own group's rows. The modulo keeps
++            # j right if a cached program's graph (traced with the first group's layer numbers) is ever re-traced:
++            # groups sharing a program have the same length n and starts n apart
++            n = st_["vl_tail_b"].shape[0]
++            j = (L_ - grp[1]) % n
++            vl = (st_["vl_tail_b"][j], st_["vl_tail_m"])
++            if route_dump and L_ == 20:
++                side.append(_route_idx(W_, cfg_, kern_, comm_, h_, pre_, vl))
++            return ffn(W_, L_, cfg_, h_, pre_, st_, comm_, kern_, t_, vl=vl)
++
++        def run_vl(name, fn, *a):
++            if name.startswith("tail_cp") and not name.startswith("tail_cp_head"):
++                gi = grp[0]
++                ga, gb = T.TAIL_GROUPS[gi]
++                if len(a[0]) != gb - ga:
++                    raise RuntimeError(f"VL tail: program {name} has {len(a[0])} layers, group {gi} is L{ga}-{gb - 1}")
++                grp[0], grp[1] = gi + 1, ga
++                stv = dict(st, vl_tail_b=eng._bvl["tail_g"][gi], vl_tail_m=self.vlm_tail)
++                nm = name + "_vl" + ("_rdump" if route_dump and name.startswith("tail_cpTrue") else "")
++                if route_dump and name.startswith("tail_cpTrue"):
++                    side.clear()
++                    out = run(nm, lambda *x: (side.clear(), (lambda r: (*r, *side))(fn(*x)))[1], *a[:3], stv, *a[4:])
++                    _save_route(eng, "l20", self.rid, out[6:])
++                    out = out[:6]
++                else:
++                    out = run(nm, fn, *a[:3], stv, *a[4:])
++                eng._vl_ctr["vl_exec"] += 1
++                eng._vl_ran.add(name + "_vl")
++                if eng.rank == 0:
++                    event("VL_EXEC", nm, self.rid)
++                return out
++            return run(name, fn, *a)
++        return T.run_tail(W, Wm, cfg, comm, kern, t, h, pre, st, cmp1, idx1, ctx_pages=ctx_pages, pieces=pieces,
++                          ffn=ffn_vl, run=run_vl, streams=streams, gathered=gathered)
++
++
++def _inject(eng, img, inp):
++    """DSV41_VL_INJECT=<dir> (troubleshooting only, never in a measured run): the span rows from span_<ident>.npy."""
++    p = os.path.join(eng._vl_inject, f"span_{int(img.ident) & ((1 << 63) - 1):x}.npy")
++    span = torch.from_numpy(np.load(p)).view(torch.bfloat16).to(eng.dev)
++    eng._enc.index_copy_(0, inp["dst"][:span.shape[0]], span)
++
++
++# ---------------------------------------------------------------- the VL programs ----------------------------------
++def _route_idx(W, cfg, kern, comm, h, pre, vl):
++    """The FFN gate's top-6 of these rows as the VL FFN chooses them (the same front and gate ops: route dump only)."""
++    from dsv41pf import ops
++    x = ops.hc_front(h, pre, W["hc_ffn_fn"], W["hc_ffn_scale"], W["hc_ffn_base"], W["ffn_norm"])[0]
++    rt = kern.extras.get("route") if not comm.single else None
++    if rt is not None:
++        _, i0 = rt(x, W["gate_w"], W["gate_b"], cfg["route_scale"])
++        _, i1 = rt(x, W["gate_w"], vl[0], cfg["route_scale"])
++    else:
++        _, i0 = ops.route(x, W["gate_w"], W["gate_b"], cfg["n_activated_experts"], cfg["route_scale"])
++        _, i1 = ops.route(x, W["gate_w"], vl[0], cfg["n_activated_experts"], cfg["route_scale"])
++    return torch.where(vl[1].reshape(-1, 1), i1, i0).to(torch.int32)
++
++
++def _save_route(eng, tag, rid, outs):
++    d = eng._vl_route_dir
++    if d is None or not outs:
++        return
++    np.save(os.path.join(d, f"route_{tag}_{rid}_r{eng.rank:02d}.npy"), outs[0].cpu().numpy())
++
++
++def enc_pre_vl(Ws, cfg, comm, kern, t, h0, emb1, st, stores, bvl, tag, route=None):
++    """programs.enc_pre (no DBG) with the VL FFN (bias_vl rows of st["e2_vlm"])."""
++    from dsv41cp import attn as A
++    from dsv41cp import mlp as M
++    from dsv41cp.programs import HC
++    from dsv41pf import layer as LY
++    from dsv41pf import ops
++    ops.set_ident(st.get("ident"))
++    h = h0.unsqueeze(1).expand(-1, HC, -1).contiguous()
++    pre = torch.zeros(h.shape[0], HC, dtype=torch.float32, device=h.device)
++    pre[:, 0] = 1.0
++    ctx = {}
++    vlm = st["e2_vlm"]
++    for Li, W in ((0, Ws[0]), (1, Ws[1])):
++        if Li == 1 and emb1 is not None:
++            h = LY.engram(W, h, emb1)
++        h, pre = A.attn_block(W, Li, cfg, h, pre, st, comm, kern, ctx, t, stores, tag=f"{tag}{Li}")
++        if route is not None and Li == 0:
++            route.append(_route_idx(W, cfg, kern, comm, h, pre, (bvl[0], vlm)))
++        h, pre = M.mlp_block(W, Li, cfg, h, pre, st, comm, kern, t, vl=(bvl[Li], vlm))
++    return h, pre
++
++
++def prologue_vl(eng, Ws, embed, eshift, eg, st, stores, tag, enc, bvl, egchk=False, route=None):
++    """cp_e2pre{nb}_{cp}_vl: enc2.prologue, h0's image rows from the encoder cache, the VL FFN."""
++    from dsv41cp import enc2 as E2
++    from dsv41pf import ops
++    comm = eng.comm
++    ops.set_ident(st.get("ident"))
++    win, tok = E2.windows(st)
++    per = embed.shape[0]
++    start = eshift.reshape(())
++    mine = (tok >= start) & (tok < start + per)
++    rows = embed.index_select(0, torch.where(mine, tok - start, torch.zeros_like(tok)))
++    h0 = comm.world_scatter(torch.where(mine[:, None], rows, torch.zeros_like(rows)))  # [R, 5120] bf16
++    vrow = st["e2_vrow"].to(torch.int64)
++    h0i = torch.where((vrow >= 0)[:, None], enc.index_select(0, vrow.clamp(min=0)), h0)
++    Vx = eng._e2_krows[2](win.contiguous(), *[eg[k] for k in E2.EG_KEYS])
++    red = comm.world_scatter(Vx)
++    R = red.shape[0]
++    dec = eng._e2_kdec[2](red.reshape(R * 48, 264).contiguous()).reshape(R, 2, 6144) * st["e2_emask"].unsqueeze(1)
++    h, pre = enc_pre_vl(Ws, eng.cfg, comm, eng.kern, E2.tcoord(eng, st), h0i, dec[:, 0], st, stores, bvl, tag,
++                        route=route)
++    out = (h, pre, dec[:, 1].contiguous())
++    if egchk:
++        out = out + (h0, dec[:, 0].contiguous(), h0i)
++    if route is not None:
++        out = out + tuple(route)
++    return out
++
++
++def group_body_vl(eng, Ws, first, h, pre, st, gst, bufs, cnt, tag, bvl6, emb=None):
++    """enc2.group_body with the VL FFN (layer j of the group: bias_vl row bvl6[j])."""
++    from dsv41cp import attn as A
++    from dsv41cp import enc2 as E2
++    from dsv41cp import layout as L
++    from dsv41cp import mlp as M
++    from dsv41pf import layer as LY
++    from dsv41pf import ops
++    comm, kern, cfg = eng.comm, eng.kern, eng.cfg
++    ops.set_ident(st.get("ident"))
++    sg = dict(st)
++    if cnt is not None:
++        sg["kv8_bad"] = cnt
++    if emb is not None:
++        h = LY.engram(Ws[0], h, emb)
++    src = {"cmp2_0": gst[6], "idx2_0": gst[7]}
++    W0 = Ws[0]
++    x = ops.hc_front(h, pre, W0["hc_attn_fn"], W0["hc_attn_scale"], W0["hc_attn_base"], W0["attn_norm"])[0]
++    carry = L.KV8.kv_src_write(kern, W0, x, sg, comm, src, 0, 0, L.GROUPS)
++    comp, keys = A.gather_comp2(0, sg, comm, kern, src, tag=f"{tag}q", bufs=bufs)
++    ctx = {"comp2": comp, "idxk2": keys, "carry": None}
++    tc = E2.tcoord(eng, st)
++    vlm = st["e2_vlm"]
++    for j, W in enumerate(Ws):
++        Li = first + j
++        h, pre = A.attn_block(W, Li, cfg, h, pre, sg, comm, kern, ctx, tc, {f"win{Li}": gst[j]}, tag=f"{tag}{j}",
++                              tl=j)
++        h, pre = M.mlp_block(W, Li, cfg, h, pre, sg, comm, kern, tc, vl=(bvl6[j], vlm))
++    return h, pre, carry
++
++
++def _subchunk_vl(eng, nb, cp, pc, st, ints, std, rids):
++    from dsv41cp import enc2 as E2
++    from dsv41cp import programs as PR
++    if getattr(eng, "_fence_enc", False):
++        return eng._fence.model_call(_subchunk_vl_body)(eng, nb, cp, pc, st, ints, std, rids)
++    return _subchunk_vl_body(eng, nb, cp, pc, st, ints, std, rids)
++
++
++def _subchunk_vl_body(eng, nb, cp, pc, st, ints, std, rids):
++    from dsv41cp import enc2 as E2
++    from dsv41cp import programs as PR
++    b = eng.base
++    eg = eng._e2_eg
++    sv = [eng.stores["win0"], eng.stores["win1"]]
++    egchk = E2.egcheck_on()
++    rdump = eng._vl_route_dir is not None
++    name = f"cp_e2pre{nb}_{cp}_vl" + ("_egchk" if egchk else "") + ("_rdump" if rdump else "")
++
++    def pre_fn(W0, W1, em_, es_, eg_, st_, w0, w1, enc_, bv_, ints=ints):
++        return prologue_vl(eng, [W0, W1], em_, es_, eg_, dict(st_, **ints), {"win0": w0, "win1": w1}, f"p{nb}", enc_,
++                           bv_, egchk=egchk, route=[] if rdump else None)
++    out = b._run(name, pre_fn, b.W[0], b.W[1], eng._e2_embed, eng._e2_eshift, eg, std, *sv, eng._enc,
++                 eng._bvl["pre"])
++    h, pre, emb14 = out[:3]
++    if egchk:
++        eng._e2_egd_vl = out[3:6] + (emb14,)
++    if rdump:
++        _save_route(eng, "l0", rids, out[-1:])
++    _ran(eng, f"cp_e2pre{nb}_{cp}_vl", rids)
++    bl = E2._bufs(eng)
++    grp = getattr(eng, "_kv8_grp", None)
++    carries = []
++    for gi, (a_, z_) in enumerate(PR.GROUPS[:2]):
++        gname = f"cp_e2grp{nb}_{cp}_{pc}_vl"
++        fn = (lambda Ws_, h_, pre_, st_, bl_, cnt_, bv_, *gs, a_=a_, ints=ints: group_body_vl(
++            eng, Ws_, a_, h_, pre_, dict(st_, **ints), gs, E2._bufd(bl_), cnt_, f"g{nb}", bv_))
++        h, pre, carry = b._run(gname, fn, b.W[a_:z_], h, pre, std, bl, None if grp is None else grp[gi],
++                               eng._bvl["g"][gi], *E2._gstores(eng, a_, gi))
++        carries.append(carry)
++        _ran(eng, gname, rids)
++    a_, z_ = PR.GROUPS[2]
++
++    def g14(Ws_, W20, h_, pre_, e_, st_, bl_, cnt_, c1, i1, cA, cB, bv_, *gs, ints=ints):
++        stx = dict(st_, **ints)
++        h2, p2, c14 = group_body_vl(eng, Ws_, 14, h_, pre_, stx, gs, E2._bufd(bl_), cnt_, f"g{nb}", bv_, emb=e_)
++        tok, own, r2 = E2.g14_tail(eng, W20, h2, p2, stx, c1, i1, [cA, cB, c14])
++        return h2, p2, tok, own, r2
++    gname = f"cp_e2g14{nb}_{cp}_{pc}_vl"
++    h, pre, _tok, own, r2 = b._run(gname, g14, b.W[a_:z_], b.W[20], h, pre, emb14, std, bl,
++                                   None if grp is None else grp[2], eng.stores["cmp1"], eng.stores["idx1"], *carries,
++                                   eng._bvl["g"][2], *E2._gstores(eng, a_, 2))
++    _ran(eng, gname, rids)
++    return h, pre, own, r2
++
++
++def _ran(eng, name, rids):
++    eng._vl_ctr["vl_exec"] += 1
++    eng._vl_ran.add(name)
++    if eng.rank == 0:
++        event("VL_EXEC", name, rids)
++
++
++def egcheck_vl(eng, cpl, st, s0, nb, P):
++    """VL EGCHECK (DSV41CP_ENC2_EGCHECK=1): this rank's differing rows of 5 comparisons."""
++    h0d, e1d, h0i, e14d = (x.cpu() for x in eng._e2_egd_vl)
++    s = cpl.sub[s0]
++    pos = s["pos"]
++    _p, h0r, eh, _w = eng._host_rows(cpl.dev_ids, pos, P)
++    em = st["e2_emask"].float().reshape(-1, 1)
++    eq = lambda a, b: int((a.view(torch.int16) != b.view(torch.int16)).any(-1).sum())  # noqa: E731
++    vrow = s["vrow_np"]
++    img = vrow >= 0
++    cache = eng._enc.index_select(0, torch.from_numpy(np.where(img, vrow, 0)).to(torch.int64).to(eng.dev)).cpu()
++    d = (eq(h0d, h0r), eq(e1d, (eh[0].float() * em).to(e1d.dtype)), eq(e14d, (eh[1].float() * em).to(e14d.dtype)),
++         eq(h0i[torch.from_numpy(img)], cache[torch.from_numpy(img)]),
++         eq(h0i[torch.from_numpy(~img)], h0d[torch.from_numpy(~img)]))
++    print(f"ENC2_EGCHECK_VL rank {eng.rank} s0 {s0} nb {nb} P {P}: differing rows h0 {d[0]} eg_L1 {d[1]} eg_L14 "
++          f"{d[2]} inj_img {d[3]} inj_txt {d[4]} of {h0r.shape[0]}", flush=True)
++    return d
++
++
++# ---------------------------------------------------------------- warm-up -------------------------------
++def expected_programs(eng) -> set:
++    from dsv41cp import engine as EN
++    from dsv41cp import tail as T
++    from dsv41vl import force_bucket
++    nbs = (2048, 4096, 16384) if EN.SMALL_FINAL else (16384,)
++    cp, pc = eng.ctx_pages, eng.pieces
++    fb = force_bucket()  # DSV41_VL_FORCE_BUCKET (test switch): every image, the warm-up's too, uses bucket fb
++    names = {f"vit_{k}{B}" for B in ((fb,) if fb else V.VIT_BUCKETS) for k in ("emb", "grp", "out")}
++    for nb in nbs:
++        names |= {f"cp_e2pre{nb}_{cp}_vl", f"cp_e2grp{nb}_{cp}_{pc}_vl", f"cp_e2g14{nb}_{cp}_{pc}_vl"}
++    if eng.nL >= 40:
++        for gi, (a, b) in enumerate(T.TAIL_GROUPS):
++            cap = a == 36 if not T._SPLIT else a >= 37
++            f32 = T._SPLIT and T._F32 and a >= 24 and b not in (28, 32, 36, 40)
++            names.add(f"tail_cp{gi == 0}{cap}{b - a}_{cp}_{pc}" + (f"_L{a}" if T._OWN else "") + ("f" if f32 else "")
++                      + "_vl")
++    return names
++
++
++def _synthetic_image(n_h, n_w, start, seed):
++    from dsv41vl.plan import MMImage, token_types
++    g = torch.Generator().manual_seed(seed)
++    feat = (torch.rand(n_h * n_w, 3, 14, 14, generator=g) * 2 - 1).to(torch.bfloat16)
++    lh, lw = -(-n_h // 3), -(-n_w // 3)
++    types = token_types(lh, lw)
++    return MMImage(10 ** 12 + seed, start, start + types.size - 1, n_h, n_w, lh, lw, types, feat)
++
++
++WARM_RID = "warmup"  # the rid list of the warm-up's VL_EXEC / VIT_EXEC lines (also in the prefill log)
++
++
++def warm(eng, out):
++    """The VL stage of _warm_serving: every ViT bucket, every VL encoder bucket and the VL tail groups run once; the
++    encoder cache, its index and the stores are cleared after. A program missing from the run fails the start."""
++    if not ON or getattr(eng, "_vit", None) is None:
++        return out
++    from dsv41vl.plan import MMPlan
++    from dsv41cp import layout as L
++    t0 = time.time()
++    if eng.rank == 0:
++        event("VL_WARMUP_START")  # NEFFs of the VL stage are newer than this line
++    rng = np.random.default_rng(1)
++    cases = []  # (P, [(n_h, n_w, start)], [prefix_len of a cache-hit re-run])
++    cases.append((300, [(39, 39, 20)], []))  # small final 2048, ViT bucket 2048, the image in the tail rows
++    cases.append((3000, [(60, 70, 100), (39, 40, 2700)], [2560]))  # 4096 final, buckets 4608 + 2048; hit re-run
++    cases.append((17384, [(93, 93, 15500), (39, 39, 17100)], []))  # ViT 9216; across the 16384 chunk; small final
++    cases.append((20000, [(39, 39, 300), (60, 60, 16300)], []))  # image in a non-final 16384 sub-chunk; across 16384
++    seed = 0
++    for P, imgs, hits in cases:
++        if P > min(eng.maxp, (eng.pages - 1) * L.GRANULE):
++            continue
++        ids = rng.integers(1000, 100000, size=P).astype(np.int64)
++        ims = []
++        for n_h, n_w, st0 in imgs:
++            seed += 1
++            im = _synthetic_image(n_h, n_w, st0, seed)
++            ids[im.start:im.end + 1] = 10 ** 6 + seed  # a sentinel-like value: the engine maps it to PAD_ID
++            ims.append(im)
++        mm = MMPlan(P, ims)
++        table = (np.arange(-(-P // L.GRANULE)) + 1).astype(np.int32)
++        S, CH = 0, 16384
++        while True:
++            n = min(CH, P - S)
++            last = S + n >= P
++            eng.prefill_step(ids[S:S + n].tolist(), None, table, S, last, key=WARM_RID, ids_full=ids[:S + n],
++                             mm=mm)
++            if last:
++                break
++            S += n
++        eng.release(WARM_RID)
++        for S in hits:  # a cache-hit final re-running image rows (the stores hold [0, S) from the request above)
++            eng.prefill_step(ids[S:].tolist(), None, table, S, True, key=WARM_RID, ids_full=ids, mm=mm)
++            eng.release(WARM_RID)
++    _warm_kv8_check(eng)  # the KV8 counter read of every CHECK_EVERY-th final compiles here
++    missing = sorted(expected_programs(eng) - eng._vl_ran)
++    if eng.rank == 0:
++        print("VL_PROGRAMS " + json.dumps(sorted(eng._vl_ran)), flush=True)
++    eng._enc.zero_()
++    eng._enc_ix.clear()
++    eng._vl_pending = set()
++    for v in eng.stores.values():
++        v.zero_()
++    if missing:
++        raise RuntimeError(f"VL warm-up: programs not compiled and run: {missing}")
++    out["vl_warm_s"] = round(time.time() - t0, 1)
++    eng.log(f"warm_serving: VL stage {out['vl_warm_s']} s, {len(eng._vl_ran)} programs")
++    return out
++
++
++def _warm_kv8_check(eng):
++    """dsv41cp/kv8.py final_check reads the device writer counters on every CHECK_EVERY-th final (default 256) with
++    eager reductions (sums of the [4, 40] and the three [4, 6] int32 counters, a stack, .cpu()) that torch-neuronx
++    compiles into 6 small programs the first time; a server reached the 256th final only in serving
++    in our tests, so it compiled after READY. The same expressions run once here, in the VL warm-up; the values are
++    discarded and no counter or state changes. Rank 0 first (one compile into the shared cache), then the others."""
++    c = getattr(eng, "_kv8_bad", None)
++    if c is None:
++        return
++
++    def read():
++        g = getattr(eng, "_kv8_grp", None)
++        if g:
++            torch.stack([c[:3].sum() + sum(x[:3].sum() for x in g), c[3].sum() + sum(x[3].sum() for x in g)]).cpu()
++        else:
++            int(c[:3].sum().item()) if c.shape[0] > 3 else int(c.sum().item())
++            int(c[3].sum().item()) if c.shape[0] > 3 else 0
++    D = getattr(eng.base, "D", None)
++    if eng.rank == 0:
++        read()
++    if D is not None:
++        D.barrier()
++    if eng.rank != 0:
++        read()

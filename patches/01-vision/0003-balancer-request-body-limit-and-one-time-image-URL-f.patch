@@ -1,0 +1,474 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: terrificdm <62762145+terrificdm@users.noreply.github.com>
+Date: Tue, 29 Dec 2026 10:00:00 +0000
+Subject: [PATCH 3/4] balancer: request-body limit and one-time image URL
+ fetching
+
+A request-body limit middleware (default 192 MiB, DSV41_BAL_MAX_BODY_BYTES)
+on the balancer, and on the nodes when DSV41_VL=1. With
+DSV41_BAL_FETCH_IMAGES=1 (the default) the balancer downloads http(s) image
+URLs once (public addresses only, ports 80/443, at most 3 redirects, 10 s,
+20 MiB an image) and inlines them as data URLs, so neither node fetches.
+---
+ sglang_neuron/disaggregation/balancer.py   |  21 +-
+ sglang_neuron/disaggregation/body_limit.py |  65 +++++
+ sglang_neuron/disaggregation/vl_fetch.py   | 325 +++++++++++++++++++++
+ 3 files changed, 410 insertions(+), 1 deletion(-)
+ create mode 100644 sglang_neuron/disaggregation/body_limit.py
+ create mode 100644 sglang_neuron/disaggregation/vl_fetch.py
+
+diff --git a/sglang_neuron/disaggregation/balancer.py b/sglang_neuron/disaggregation/balancer.py
+index 72af2fe..94dec23 100644
+--- a/sglang_neuron/disaggregation/balancer.py
++++ b/sglang_neuron/disaggregation/balancer.py
+@@ -47,6 +47,7 @@ import gc
+ import ipaddress
+ import json
+ import logging
++import os
+ import random
+ from dataclasses import dataclass, field
+ from time import perf_counter, time_ns
+@@ -477,6 +478,13 @@ async def lifespan(_app):
+ 
+ 
+ app = FastAPI(lifespan=lifespan)
++# the request-body limit (vision checkout: always on), outermost
++from sglang_neuron.disaggregation.body_limit import BodyLimitMiddleware  # noqa: E402
++
++app.add_middleware(BodyLimitMiddleware, max_bytes=int(os.environ.get("DSV41_BAL_MAX_BODY_BYTES", "") or 201326592),
++                   name="balancer")
++# DSV41_BAL_FETCH_IMAGES=1 (default): http(s) images fetched once here and inlined (vl_fetch.py)
++_FETCH_IMAGES = os.environ.get("DSV41_BAL_FETCH_IMAGES", "1") == "1"
+ backends: Optional[Backends] = None
+ trace: Optional["Trace"] = None
+ 
+@@ -526,7 +534,15 @@ def _authorization(headers) -> Dict[str, str]:
+ async def _forward(client: Request, endpoint: str):
+     origin = _Origin(uuid4().hex, time_ns(), perf_counter(), endpoint) if trace is not None else None
+     try:
+-        request = _Request(await client.body(), client.headers, endpoint, origin)
++        body = await client.body()
++        if _FETCH_IMAGES and endpoint in ("generate", "v1/chat/completions"):
++            from sglang_neuron.disaggregation import vl_fetch
++            try:
++                body = await vl_fetch.inline(body, endpoint)
++            except vl_fetch.FetchRefused as e:
++                print(f"VL_FETCH_REFUSED {e.reason}", flush=True)
++                raise HTTPException(400, f"image fetch refused: {e.reason}")
++        request = _Request(body, client.headers, endpoint, origin)
+         await backends.dp_sizes(request.auth)
+         attempt = _Attempt(request)
+     except HTTPException as error:
+@@ -833,6 +849,9 @@ def main(argv=None) -> None:
+         log.warning("--prefill %s is a loopback address, which the decode servers are told to bootstrap from: a decode "
+                     "server on another host fails at its bootstrap timeout; give the prefill server's own address",
+                     ", ".join(loopback))
++    if _FETCH_IMAGES:
++        from sglang_neuron.disaggregation import vl_fetch
++        vl_fetch.check_version()  # the pinned connector follows a read aiohttp version
+     backends = Backends(args.prefill, args.bootstrap_port, args.decode, args.timeout_s, retry=not args.no_retry)
+     trace = Trace(args.trace_file) if args.trace_file else None
+     # timeout_keep_alive > the AgentX client (aiperf) keep-alive of 300 s: with uvicorn's default 5 s an idle pooled
+diff --git a/sglang_neuron/disaggregation/body_limit.py b/sglang_neuron/disaggregation/body_limit.py
+new file mode 100644
+index 0000000..3fa075b
+--- /dev/null
++++ b/sglang_neuron/disaggregation/body_limit.py
+@@ -0,0 +1,65 @@
++# SPDX-License-Identifier: Apache-2.0
++"""Request-body limit: an outermost pure-ASGI middleware for the balancer (always, in the
++vision checkout) and both nodes (DSV41_VL=1). 413 when Content-Length is over the limit (nothing read), or as soon as a
++chunked body passes it (the rest not read); one log line VL_BODY_TOO_LARGE."""
++from __future__ import annotations
++
++class _TooLarge(Exception):
++    pass
++
++
++class BodyLimitMiddleware:
++    """Pure ASGI (outermost): Content-Length over the limit -> 413 before any read; chunked bodies counted while read,
++    413 as soon as the count passes the limit (the rest is not read). One log line VL_BODY_TOO_LARGE."""
++
++    def __init__(self, app, max_bytes: int, name: str = "node"):
++        self.app, self.max, self.name = app, int(max_bytes), name
++
++    async def _413(self, send):
++        body = b'{"error":{"message":"request body too large","type":"RequestEntityTooLarge","code":413}}'
++        await send({"type": "http.response.start", "status": 413,
++                    "headers": [(b"content-type", b"application/json"), (b"content-length", str(len(body)).encode())]})
++        await send({"type": "http.response.body", "body": body})
++
++    async def __call__(self, scope, receive, send):
++        if scope.get("type") != "http":
++            return await self.app(scope, receive, send)
++        for k, v in scope.get("headers") or []:
++            if k.lower() == b"content-length":
++                try:
++                    n = int(v)
++                except ValueError:
++                    n = -1
++                if n > self.max:
++                    print(f"VL_BODY_TOO_LARGE {self.name} content-length {n} > {self.max}", flush=True)
++                    return await self._413(send)
++        count = [0]
++        started = [False]
++        refused = [False]
++
++        async def recv():
++            msg = await receive()
++            if msg.get("type") == "http.request":
++                count[0] += len(msg.get("body", b"") or b"")
++                if count[0] > self.max:
++                    if not refused[0]:
++                        # the 413 goes out here, before the app sees the error: FastAPI's body parsing turns an
++                        # exception from receive into its own 400, which snd then drops
++                        refused[0] = True
++                        print(f"VL_BODY_TOO_LARGE {self.name} streamed > {self.max}", flush=True)
++                        if not started[0]:
++                            started[0] = True
++                            await self._413(send)
++                    raise _TooLarge()
++            return msg
++
++        async def snd(msg):
++            if refused[0]:
++                return  # the 413 is already sent: whatever the app answers to the cut body is dropped
++            if msg.get("type") == "http.response.start":
++                started[0] = True
++            await send(msg)
++        try:
++            await self.app(scope, recv, snd)
++        except _TooLarge:
++            pass
+diff --git a/sglang_neuron/disaggregation/vl_fetch.py b/sglang_neuron/disaggregation/vl_fetch.py
+new file mode 100644
+index 0000000..715e1fb
+--- /dev/null
++++ b/sglang_neuron/disaggregation/vl_fetch.py
+@@ -0,0 +1,325 @@
++# SPDX-License-Identifier: Apache-2.0
++"""The balancer's image downloader (DSV41_BAL_FETCH_IMAGES=1, the vision default).
++
++OpenAI chat image_url.url and /generate image_data strings that start with http:// or https:// are fetched once here
++and inlined as data:image/<png|jpeg|gif|webp|bmp>;base64 URLs (the subtype from the file's magic bytes), so both nodes
++see the same bytes and neither node ever fetches. Every hop (the first URL and each redirect target):
++  1 one parser: u = yarl.URL(url) (aiohttp's own yarl); scheme http/https, port 80/443 (+ DSV41_BAL_FETCH_PORTS), no
++    userinfo, a raw_host; the same u object goes to session.get, so the host checked is the host connected
++  2 the allowed addresses, decided before any connection: an IP literal (aiohttp.helpers.is_ip_address) must parse
++    strictly with ipaddress (127.1, 2130706433, 0127.0.0.1 refused); a name resolves with loop.getaddrinfo; every
++    address must pass allowed_ip (public, not multicast; IPv4-mapped judged as IPv4; IPv4-compatible, NAT64, 6to4,
++    Teredo, site-local refused)
++  3 a PinnedConnector per hop: PinnedResolver({raw_host: allowed}) (no fallback, no DNS), no DNS cache, force_close,
++    trust_env=False, allow_redirects=False; before create_connection (TLS, request bytes) the connected socket's peer
++    must be in allowed (VL_FETCH_CONNECT <ip> per attempt)
++  4 redirects 301/302/303/307/308, at most 3, Location joined per RFC 3986 (u.join), every check again
++  5 total 10 s, connect 3 s, <= 20 MiB (Content-Length and streamed), 2xx only, <= 4 parallel, <= 128 MiB a request
++Failures: HTTP 400 "image fetch refused: <reason>" (no address echoed), log VL_FETCH_REFUSED <reason>.
++"""
++from __future__ import annotations
++
++import asyncio
++import base64
++import ipaddress
++import json
++import logging
++import os
++import socket
++import sys
++
++import aiohttp
++import yarl
++from aiohttp.client_exceptions import ClientConnectorCertificateError, ClientConnectorError, ClientConnectorSSLError
++
++log = logging.getLogger("vl_fetch")
++
++# _wrap_create_connection below follows these aiohttp versions' TCPConnector._wrap_create_connection
++SUPPORTED_AIOHTTP = ("3.14.5",)
++MIB = 1 << 20
++MAX_BYTES = 20 * MIB
++MAX_REQ_BYTES = 128 * MIB
++MAX_REDIRECTS = 3
++TOTAL_S, CONNECT_S = 10.0, 3.0
++PARALLEL = 4
++REDIRECT_CODES = (301, 302, 303, 307, 308)
++_DENY6 = [ipaddress.ip_network(n) for n in ("::/96", "64:ff9b::/96", "64:ff9b:1::/48", "2002::/16", "2001::/32",
++                                              "fec0::/10")]
++
++
++class FetchRefused(Exception):
++    def __init__(self, reason: str):
++        super().__init__(reason)
++        self.reason = reason
++
++
++def check_version() -> None:
++    if aiohttp.__version__ not in SUPPORTED_AIOHTTP:
++        raise RuntimeError(f"DSV41_BAL_FETCH_IMAGES=1: aiohttp {aiohttp.__version__} is not a version the pinned "
++                           f"connector was checked against ({', '.join(SUPPORTED_AIOHTTP)}); set "
++                           "DSV41_BAL_FETCH_IMAGES=0 or pin aiohttp")
++
++
++def allowed_ports() -> set:
++    extra = os.environ.get("DSV41_BAL_FETCH_PORTS", "")
++    return {80, 443} | {int(p) for p in extra.replace(",", " ").split() if p}
++
++
++def allowed_ip(ip) -> bool:
++    ip = ipaddress.ip_address(ip) if not isinstance(ip, (ipaddress.IPv4Address, ipaddress.IPv6Address)) else ip
++    if ip.version == 6:
++        if ip.ipv4_mapped is not None:
++            return allowed_ip(ip.ipv4_mapped)
++        if any(ip in n for n in _DENY6):
++            return False
++    return bool(ip.is_global) and not ip.is_multicast
++
++
++def check_url(u: yarl.URL, ports=None) -> None:
++    if u.scheme not in ("http", "https"):
++        raise FetchRefused("scheme")
++    if u.port not in (ports if ports is not None else allowed_ports()):
++        raise FetchRefused("port")
++    if u.user or u.password:
++        raise FetchRefused("userinfo")
++    if not u.raw_host:
++        raise FetchRefused("no_host")
++
++
++async def allowed_addresses(u: yarl.URL, getaddrinfo=None) -> list:
++    """The addresses this hop may connect to (all must pass allowed_ip, else the hop is refused)."""
++    from aiohttp.helpers import is_ip_address
++    host = u.raw_host
++    if is_ip_address(host):
++        try:
++            ips = [str(ipaddress.ip_address(host))]
++        except ValueError:
++            raise FetchRefused("ip_literal")
++    else:
++        gai = getaddrinfo or asyncio.get_running_loop().getaddrinfo
++        try:
++            infos = await gai(host, u.port, type=socket.SOCK_STREAM)
++        except OSError:
++            raise FetchRefused("resolve")
++        ips = sorted({str(ipaddress.ip_address(i[4][0])) for i in infos})
++        if not ips:
++            raise FetchRefused("resolve")
++    for ip in ips:
++        if not allowed_ip(ip):
++            raise FetchRefused("address")
++    return ips
++
++
++class PinnedResolver(aiohttp.abc.AbstractResolver):
++    """Returns the hop's allowed addresses for its host only; anything else raises (no other resolver, no DNS)."""
++
++    def __init__(self, mapping: dict):
++        self.mapping = {k: list(v) for k, v in mapping.items()}
++        self.calls = []
++
++    async def resolve(self, host, port=0, family=socket.AF_INET):
++        self.calls.append(host)
++        if host not in self.mapping:
++            raise OSError(f"PinnedResolver: {host!r} is not pinned")
++        out = []
++        for ip in self.mapping[host]:
++            fam = socket.AF_INET6 if ":" in ip else socket.AF_INET
++            out.append({"hostname": host, "host": ip, "port": port, "family": fam, "proto": 0,
++                        "flags": socket.AI_NUMERICHOST})
++        return out
++
++    async def close(self):
++        return None
++
++
++def _peer_ip(sock) -> str:
++    return str(ipaddress.ip_address(sock.getpeername()[0].split("%")[0]))
++
++
++class PinnedConnector(aiohttp.TCPConnector):
++    """aiohttp 3.14.5's _wrap_create_connection with the peer check between the TCP connect and create_connection
++    (TLS and the request come after it: a refused peer gets no byte). connect_fn / peername_fn: test injection."""
++
++    def __init__(self, allowed, *a, connect_fn=None, peername_fn=None, on_connect=None, **kw):
++        super().__init__(*a, **kw)
++        self._allowed = {str(ipaddress.ip_address(x)) for x in allowed}
++        self._connect_fn = connect_fn
++        self._peername_fn = peername_fn or _peer_ip
++        self._on_connect = on_connect
++
++    async def _wrap_create_connection(self, *args, addr_infos, req, timeout, client_error=ClientConnectorError,
++                                      **kwargs):
++        import aiohappyeyeballs
++        from aiohttp.connector import cert_errors, ssl_errors
++        from aiohttp.helpers import ceil_timeout
++        try:
++            async with ceil_timeout(timeout.sock_connect, ceil_threshold=timeout.ceil_threshold):
++                start = self._connect_fn or aiohappyeyeballs.start_connection
++                sock = await start(addr_infos=addr_infos, local_addr_infos=self._local_addr_infos,
++                                   happy_eyeballs_delay=self._happy_eyeballs_delay, interleave=self._interleave,
++                                   loop=self._loop, socket_factory=self._socket_factory)
++                peer = self._peername_fn(sock)
++                print(f"VL_FETCH_CONNECT {peer}", flush=True)
++                if self._on_connect is not None:
++                    self._on_connect(peer)
++                if peer not in self._allowed:
++                    sock.close()
++                    raise FetchRefused("peer")
++                if kwargs.get("ssl") and self._ssl_shutdown_timeout and sys.version_info >= (3, 11):
++                    kwargs["ssl_shutdown_timeout"] = self._ssl_shutdown_timeout
++                return await self._loop.create_connection(*args, **kwargs, sock=sock)
++        except cert_errors as exc:
++            raise ClientConnectorCertificateError(req.connection_key, exc) from exc
++        except ssl_errors as exc:
++            raise ClientConnectorSSLError(req.connection_key, exc) from exc
++        except OSError as exc:
++            if exc.errno is None and isinstance(exc, asyncio.TimeoutError):
++                raise
++            raise client_error(req.connection_key, exc) from exc
++
++
++def sniff(b: bytes):
++    if b.startswith(b"\x89PNG\r\n\x1a\n"):
++        return "png"
++    if b.startswith(b"\xff\xd8\xff"):
++        return "jpeg"
++    if b[:6] in (b"GIF87a", b"GIF89a"):
++        return "gif"
++    if b[:4] == b"RIFF" and b[8:12] == b"WEBP":
++        return "webp"
++    if b[:2] == b"BM":
++        return "bmp"
++    return None
++
++
++class Fetcher:
++    """One fetch of one URL; the injected functions are for the CPU tests (bal_fetch_test.py) only."""
++
++    def __init__(self, getaddrinfo=None, connect_fn=None, peername_fn=None, ports=None, total_s=TOTAL_S,
++                 connect_s=CONNECT_S, max_bytes=MAX_BYTES):
++        self.getaddrinfo, self.connect_fn, self.peername_fn = getaddrinfo, connect_fn, peername_fn
++        self.ports = ports
++        self.total_s, self.connect_s, self.max_bytes = total_s, connect_s, max_bytes
++        self.resolvers = []  # (raw_host, PinnedResolver) per hop
++        self.connects = []  # peer ips of the connection attempts
++
++    async def fetch(self, url: str) -> bytes:
++        try:
++            async with asyncio.timeout(self.total_s):
++                return await self._fetch(url)
++        except TimeoutError:
++            raise FetchRefused("timeout")
++
++    async def _fetch(self, url: str) -> bytes:
++        try:
++            u = yarl.URL(url)
++        except (ValueError, TypeError):
++            raise FetchRefused("url")
++        for hop in range(MAX_REDIRECTS + 1):
++            check_url(u, self.ports)
++            allowed = await allowed_addresses(u, self.getaddrinfo)
++            res = PinnedResolver({u.raw_host: allowed})
++            self.resolvers.append((u.raw_host, res))
++            conn = PinnedConnector(allowed, resolver=res, use_dns_cache=False, force_close=True,
++                                   connect_fn=self.connect_fn, peername_fn=self.peername_fn,
++                                   on_connect=self.connects.append)
++            to = aiohttp.ClientTimeout(total=None, sock_connect=self.connect_s, connect=self.connect_s)
++            async with aiohttp.ClientSession(connector=conn, trust_env=False, timeout=to) as s:
++                try:
++                    async with s.get(u, allow_redirects=False) as r:
++                        if r.status in REDIRECT_CODES:
++                            loc = r.headers.get("Location")
++                            if not loc:
++                                raise FetchRefused("redirect_location")
++                            try:
++                                u = u.join(yarl.URL(loc))
++                            except (ValueError, TypeError):
++                                raise FetchRefused("redirect_location")
++                            continue
++                        if 300 <= r.status < 400:
++                            raise FetchRefused("redirect_status")
++                        if not 200 <= r.status < 300:
++                            raise FetchRefused("status")
++                        if r.content_length is not None and r.content_length > self.max_bytes:
++                            raise FetchRefused("too_large")
++                        buf = bytearray()
++                        async for chunk in r.content.iter_chunked(1 << 16):
++                            buf += chunk
++                            if len(buf) > self.max_bytes:
++                                raise FetchRefused("too_large")
++                        return bytes(buf)
++                except FetchRefused:
++                    raise
++                except aiohttp.ClientError as e:
++                    if isinstance(getattr(e, "__cause__", None), FetchRefused):
++                        raise e.__cause__
++                    raise FetchRefused("connect")
++        raise FetchRefused("redirects")
++
++
++def _image_refs(body: dict, endpoint: str) -> list:
++    """[(container, key)] of every image string the request carries (chat image_url.url, /generate image_data)."""
++    refs = []
++    if endpoint.endswith("chat/completions"):
++        for m in body.get("messages") or []:
++            c = m.get("content") if isinstance(m, dict) else None
++            for it in c if isinstance(c, list) else []:
++                if isinstance(it, dict) and it.get("type") == "image_url":
++                    iu = it.get("image_url")
++                    if isinstance(iu, dict) and isinstance(iu.get("url"), str):
++                        refs.append((iu, "url"))
++                    elif isinstance(iu, str):
++                        refs.append((it, "image_url"))
++    elif endpoint.endswith("generate"):
++        d = body.get("image_data")
++        if isinstance(d, str):
++            refs.append((body, "image_data"))
++        elif isinstance(d, list):
++            for i, x in enumerate(d):
++                if isinstance(x, str):
++                    refs.append((d, i))
++                elif isinstance(x, list):
++                    refs += [(x, j) for j, y in enumerate(x) if isinstance(y, str)]
++    return refs
++
++
++def _is_remote(s: str) -> bool:
++    return s[:8].lower().startswith(("http://", "https://"))
++
++
++async def inline(body_bytes: bytes, endpoint: str, fetcher_factory=Fetcher) -> bytes:
++    """The request body with every http(s) image replaced by a data URL; the body unchanged when there is none.
++    FetchRefused(reason) on any failure."""
++    if b"http" not in body_bytes:
++        return body_bytes
++    try:
++        body = json.loads(body_bytes)
++    except (ValueError, RecursionError):  # RecursionError: nesting deeper than json allows
++        return body_bytes  # the servers answer the malformed body
++    if not isinstance(body, dict):
++        return body_bytes
++    refs = [(c, k) for c, k in _image_refs(body, endpoint) if _is_remote(c[k])]
++    if not refs:
++        return body_bytes
++    sem = asyncio.Semaphore(PARALLEL)
++    total = [0]
++
++    async def one(c, k):
++        async with sem:
++            b = await fetcher_factory().fetch(c[k])
++        total[0] += len(b)
++        if total[0] > MAX_REQ_BYTES:
++            raise FetchRefused("request_too_large")
++        sub = sniff(b)
++        if sub is None:
++            raise FetchRefused("not_an_image")
++        c[k] = f"data:image/{sub};base64," + base64.b64encode(b).decode("ascii")
++    tasks = [asyncio.ensure_future(one(c, k)) for c, k in refs]
++    try:
++        await asyncio.gather(*tasks)
++    except BaseException:
++        for t in tasks:
++            t.cancel()
++        await asyncio.gather(*tasks, return_exceptions=True)
++        raise
++    return json.dumps(body).encode()

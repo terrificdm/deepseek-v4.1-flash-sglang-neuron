@@ -1,0 +1,4 @@
+0001-dsv41vl-DeepSeek-V4.1-Flash-1214-image-input-package.patch
+0002-dsv41-wire-image-requests-into-the-prefill-engine-an.patch
+0003-balancer-request-body-limit-and-one-time-image-URL-f.patch
+0004-pd-tools-image-start-up-checks-in-fresh_pd.sh.patch

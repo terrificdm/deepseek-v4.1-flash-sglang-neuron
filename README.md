@@ -9,6 +9,8 @@
 > repository. We arranged them as a step-by-step tutorial for `DeepSeek-V4.1-Flash-1214`, wrapped the steps in
 > parameterized scripts and added our own measurements. No file of qingzwang/sglang-neuron or SGLang is copied here:
 > the scripts clone both at pinned commits. Details: [NOTICE](NOTICE), [PROVENANCE.md](PROVENANCE.md).
+> The optional image-input layer ([patches/01-vision](patches/01-vision/README.md)) is our own change on top of that
+> commit, shipped as patches.
 
 This tutorial serves [deepseek-ai/DeepSeek-V4.1-Flash-1214](https://huggingface.co/deepseek-ai/DeepSeek-V4.1-Flash-1214)
 on two **trn2.48xlarge** instances with SGLang and the sglang-neuron plugin, prefill and decode disaggregated: one
@@ -22,6 +24,7 @@ the site settings → build the node-local data → start the pair → send requ
 ## Contents
 
 - [Overview](#overview)
+- [Version layers](#version-layers)
 - [Prerequisites](#prerequisites)
 - [Step 0. Launch the two instances](#step-0-launch-the-two-instances)
 - [Step 1. Host setup and check](#step-1-host-setup-and-check)
@@ -34,8 +37,10 @@ the site settings → build the node-local data → start the pair → send requ
 - [Step 8. Smoke test](#step-8-smoke-test)
 - [Step 9. Benchmark (AgentX)](#step-9-benchmark-agentx)
 - [Accuracy (optional)](#accuracy-optional)
+- [Image input (optional, layer 1)](#image-input-optional-layer-1)
 - [Stopping, restarting, recovery](#stopping-restarting-recovery)
 - [Limitations](#limitations)
+- [Future work](#future-work)
 - [Before production](#before-production)
 - [Troubleshooting](#troubleshooting)
 - [Repository layout](#repository-layout)
@@ -55,7 +60,8 @@ prefill ══ KV records over NIXL LIBFABRIC / EFA (device to device) ══> d
 - **Serving features**: `/v1/chat/completions` (streamed and not), structured `tool_calls` (parallel calls included),
   thinking with `reasoning_content`, `reasoning_effort`, 1,048,064-token context, prefix cache with a host tier
   (HiCache).
-- **Not supported yet** (details in [Limitations](#limitations)): image input, structured output / JSON mode,
+- **Image input**: optional, with the patches of layer 1 ([Version layers](#version-layers)).
+- **Not supported yet** (details in [Limitations](#limitations)): structured output / JSON mode,
   `tool_choice: "required"` or a named function, penalties / `logit_bias` / `n` > 1 / `logprobs`.
 
 Measured on DeepSeek-V4.1-Flash-1214 (AgentX, 3600 s a point, benchmark mode; [results/README.md](results/README.md)):
@@ -81,6 +87,17 @@ Time from two fresh instances to the first request, as measured:
 | Step 5, decode stores | 19-25 minutes |
 | Step 6, first start (empty compile caches) | 27-30 minutes; later starts 10.5-12.5 minutes |
 | Step 9, one AgentX point | about 1 h 35 min |
+
+## Version layers
+
+The tutorial is built in layers. Layer 0 is the plugin commit as published; each further layer is a set of patches
+on top of the previous one, applied with [scripts/apply_patches.sh](scripts/apply_patches.sh). You can stop at any
+layer. Changes per layer: [CHANGELOG.md](CHANGELOG.md).
+
+| Layer | What it adds | How to get it | Measured impact | Known limitations |
+|---|---|---|---|---|
+| 0 (`layer0-text`) | the text deployment of Steps 0-9: qingzwang/sglang-neuron `6b157ec` as published | Steps 0-9 | the tables of this README | [Limitations](#limitations) |
+| 1 (`layer1-vision`) | image input: preprocessing on the CPU, ViT and aligner on the prefill node's NeuronCores; off unless switched on | `apply_patches.sh 01-vision`, then `set_vision.sh on` ([patches/01-vision](patches/01-vision/README.md)) | text traffic with images on: AgentX c16 within 0.3 % of layer 0 with the same parser flags on throughput, TPOT and interactivity, TTFT mean +1.8 %; image TTFT +0.10 to +0.20 s at concurrency 1 | image throughput at concurrency 16 about 0.7 of text; slower tail in mixed traffic; one unexplained prefill restart in testing ([details](patches/01-vision/README.md#known-limitations)) |
 
 ## Prerequisites
 
@@ -535,6 +552,43 @@ Ours (1214): GSM8K 96.89, MMLU-Pro 84.40, AIME greedy 73.33, AIME ×8 72.08. Pub
 build: GSM8K 97.12, MMLU-Pro 85.40, AIME ×8 pooled 74.03. The MMLU-Pro questions need not be the same as the published
 ones, and AIME varies between runs. Expected md5 of the data and details: [results/README.md, section 5](results/README.md#5-accuracy-1214).
 
+## Image input (optional, layer 1)
+
+Layer 1 adds image input (OpenAI `image_url` parts, `/generate` with `image_data`), split as on GPUs: the image
+preprocessing runs on the CPU in both nodes' tokenizers, the ViT and the aligner run on the prefill node's NeuronCores.
+It is off unless switched on, so there are two ways to run layer 1:
+
+- **Text only** (`set_vision.sh off`, or layer 0): no image module is loaded; text behaviour and performance as
+  layer 0 (AgentX c16 with images off: 567.90 tok/s, TPOT p50 9.83 ms, TTFT mean 0.886 s, p90 1.529 s); a chat message
+  with `image_url` returns 400.
+- **With images** (`set_vision.sh on`): both nodes get `DSV41_VL=1` and the launch flags `--enable-multimodal
+  --image-processor-backend pil --limit-mm-data-per-request {"image":64}`, the balancer `DSV41_BAL_FETCH_IMAGES=1`.
+  Text-only traffic keeps its performance (567.22 tok/s, TPOT 9.83 ms, TTFT mean 0.896 s, p90 1.536 s). Under heavy
+  image traffic image requests reach about 0.7 of the throughput of text requests of the same length.
+
+**Both nodes**, with the pair stopped (`bash scripts/stop_pd.sh` on the decode node):
+
+```bash
+cd ~/deepseek-v4.1-flash-sglang-neuron
+bash scripts/apply_patches.sh 01-vision    # APPLY_OK 01-vision
+bash scripts/set_vision.sh on              # VISION_ON ... (md5 ...): the same md5 on both nodes
+```
+
+Then start the pair as in Step 6 (`bash scripts/start_pd.sh serve`). The first start after the patches compiles again
+(22.0 minutes to ready on empty caches; a later restart 14.0 minutes). A request (`U`, `M` as in Step 7):
+
+```bash
+IMG=$(base64 -w0 /path/to/picture.jpg)
+curl -s $U/v1/chat/completions -H 'Content-Type: application/json' -d '{"model": "'$M'", "max_tokens": 256,
+  "messages": [{"role": "user", "content": [
+    {"type": "image_url", "image_url": {"url": "data:image/jpeg;base64,'$IMG'"}},
+    {"type": "text", "text": "What is in this picture? Answer in one sentence."}]}]}'
+```
+
+What the patches change, the request limits, the verification, all measurements, the limitations, and how to switch
+off or go back: [patches/01-vision/README.md](patches/01-vision/README.md). Results: [results/README.md, section
+9](results/README.md#9-image-input-layer-1).
+
 ## Stopping, restarting, recovery
 
 | Situation | What to do (decode node unless noted) |
@@ -551,9 +605,19 @@ paths).
 
 ## Limitations
 
-- **No image input yet.** A chat message with an `image_url` part returns HTTP 400 ("Model only supports text
-  input"). The native `/generate` endpoint accepts `image_data` and returns 200, but **drops the image silently**: the
-  output and the prompt token count are the same as without the image. Do not send images to `/generate`.
+- **Image input needs layer 1** ([Image input](#image-input-optional-layer-1)). On layer 0, and on layer 1 with
+  images off, a chat message with an `image_url` part returns HTTP 400 ("Model only supports text input"), and the
+  native `/generate` endpoint accepts `image_data` and returns 200 but **drops the image silently** (the output and the
+  prompt token count are the same as without the image). With images on, both use the image.
+- **Image input, layer 1** ([details](patches/01-vision/README.md#known-limitations)): at concurrency 16 with every
+  request carrying an image, throughput is 0.67-0.70 of text requests of the same length; with one image request
+  every 5 s next to AgentX c16, TTFT p90 rose from 1.536 s to 1.754 s; inline images only at the nodes (URLs are
+  fetched by the balancer, public addresses only); at most 64 images and 128,000,000 pixels a request; no video or
+  audio. In testing the prefill restarted once after NaN/inf logits at first-token sampling (5,079 requests got 502,
+  not reproduced in 58,067 later requests): clients should retry on 502.
+- With the reasoning parser and thinking on, an answer of exactly one generated token can come back empty (the token
+  is `</think>`) or as "�" (half of a multi-byte character). The benchmark client counted 1-2 such warm-up requests
+  as errors in the layer-1 AgentX runs.
 - **No structured output / JSON mode**: `response_format` with a JSON schema returns 400 ("constrained generation ...
   not applied by the Neuron device sampler"), and so do `tool_choice: "required"` and a named function in
   `tool_choice`. `tool_choice: "auto"` (the default) works.
@@ -575,6 +639,17 @@ paths).
   so greedy output repeats only for an identical batch (plugin README, "Known issues").
 - The server registers the name `deepseek-ai/DeepSeek-V4.1-Flash` for the 1214 weights.
 - The weights, stores, weight cache and compile caches live on instance storage; a replaced instance rebuilds them.
+
+## Future work
+
+- **Image requests in the paired first-token step** (layer 1): today text requests are computed two at a time in the
+  prefill's first-token call and image requests one at a time, which is the main reason image throughput at
+  concurrency 16 is about 0.7 of text. Pairing image requests needs paired variants of the image programs; the
+  expected gain is image throughput close to that of text requests of the same length. Part of the gap stays: image
+  answers have a lower speculative acceptance length (2.53 against 2.94-3.18), a property of the model.
+- A NaN/inf check before sampling that saves the request's input and logits, to find the cause of the one prefill
+  restart seen in testing.
+- A one-token answer with the reasoning parser on (empty or "�").
 
 ## Before production
 
@@ -625,6 +700,9 @@ This tutorial stops at a working, benchmarked deployment. Before production traf
 | [scripts/smoke.py](scripts/smoke.py), [data/gsm8k_test_first5.json](data/gsm8k_test_first5.json) | smoke test |
 | [scripts/setup_agentx.sh](scripts/setup_agentx.sh), [run_agentx_point.sh](scripts/run_agentx_point.sh), [summarize_agentx.py](scripts/summarize_agentx.py) | AgentX benchmark |
 | [scripts/build_evaldata.py](scripts/build_evaldata.py) | accuracy data for the plugin's `evals_pd.sh` |
+| [patches/01-vision/](patches/01-vision/README.md) | layer 1, image input: 4 patches on `6b157ec`, `series`, `layer.env` (base and result trees), description |
+| [scripts/apply_patches.sh](scripts/apply_patches.sh), [set_vision.sh](scripts/set_vision.sh) | put the plugin checkout on a layer; switch image input on or off in `pd.env` |
+| [CHANGELOG.md](CHANGELOG.md) | the layers and their changes |
 | [requirements/](requirements/) | package lists of the serving venv and of the benchmark client as measured (reference) |
 | [results/](results/) | our measurements: AgentX (1214 and the original model), accuracy, API checks, times |
 | [NOTICE](NOTICE), [PROVENANCE.md](PROVENANCE.md), [LICENSE](LICENSE) | origin of the content, third-party sources, license |
