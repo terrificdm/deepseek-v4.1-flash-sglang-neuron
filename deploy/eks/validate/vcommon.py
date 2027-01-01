@@ -25,13 +25,14 @@ def _conn(url, timeout):
     return cls(u.hostname, u.port or (443 if u.scheme == "https" else 80), timeout=timeout), u.path.rstrip("/")
 
 
-def post_json(url, path, body, timeout=900):
-    """POST a JSON body; returns {status, json (or None), text, t_start, t_headers, t_end}."""
+def post_json(url, path, body, timeout=900, headers=None):
+    """POST a JSON body (extra request `headers` optional); returns {status, json (or None), text, t_start, t_headers,
+    t_end}."""
     c, base = _conn(url, timeout)
     t0 = now()
     rec = {"status": None, "json": None, "text": "", "t_start": t0}
     try:
-        c.request("POST", base + path, body=json.dumps(body), headers={"Content-Type": "application/json"})
+        c.request("POST", base + path, body=json.dumps(body), headers={"Content-Type": "application/json", **(headers or {})})
         r = c.getresponse()
         rec["t_headers"] = now()
         rec["status"] = r.status
@@ -61,7 +62,7 @@ def get(url, path, timeout=60):
         c.close()
 
 
-def post_sse(url, path, body, timeout=900, stop=None):
+def post_sse(url, path, body, timeout=900, stop=None, headers=None):
     """POST a streaming request and read the SSE events. stop(events) -> True closes the connection early (a client
     disconnect). Returns {status, events: [{t, event, data}], done (a [DONE] line or the stream ended normally),
     closed_early, t_start, t_end, error}."""
@@ -70,7 +71,7 @@ def post_sse(url, path, body, timeout=900, stop=None):
     rec = {"status": None, "events": [], "done": False, "closed_early": False, "t_start": t0}
     try:
         c.request("POST", base + path, body=json.dumps(body), headers={"Content-Type": "application/json",
-                                                                        "Accept": "text/event-stream"})
+                                                                        "Accept": "text/event-stream", **(headers or {})})
         r = c.getresponse()
         rec["status"] = r.status
         if r.status != 200:

@@ -11,7 +11,8 @@
 # Every mode first writes the plugin's pd.env (write_pd_env.sh with the pod's own IP; only the plugin's SSH driver
 # uses those addresses, which pods do not run), turns on the layer-1 endpoints (set_api.sh on) and switches image
 # input per VISION (set_vision.sh), in the README's order.
-# Environment: POD_IP, VISION (on|off), PREFILL_URL / DECODE_URL / BOOTSTRAP_PORT (balancer).
+# Environment: POD_IP, VISION (on|off), PREFILL_URL / DECODE_URL / BOOTSTRAP_PORT (balancer), BALANCER_TRACE_FILE
+# (balancer: its --trace-file, one JSON line per request; empty = no trace).
 set -euo pipefail
 MODE=${1:?prepare or serve}; ROLE=${2:?prefill, decode or balancer}
 TUT=/opt/dsv41-tutorial
@@ -62,6 +63,7 @@ case $MODE/$ROLE in
     source "$PD_DIR/node_env.sh" decode
     unset NEURON_CC_FLAGS
     exec python -m sglang_neuron.disaggregation.balancer --prefill "${PREFILL_URL:?}" --decode "${DECODE_URL:?}" \
-      --bootstrap-port "${BOOTSTRAP_PORT:-8998}" --host 0.0.0.0 --port "${BALANCER_PORT:-8000}" ;;
+      --bootstrap-port "${BOOTSTRAP_PORT:-8998}" --host 0.0.0.0 --port "${BALANCER_PORT:-8000}" \
+      ${BALANCER_TRACE_FILE:+--trace-file "$BALANCER_TRACE_FILE"} ;;
   *) die "usage: pd-start.sh prepare|serve prefill|decode|balancer" ;;
 esac

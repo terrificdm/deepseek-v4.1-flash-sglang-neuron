@@ -66,6 +66,9 @@ spec:
             - { name: PREFILL_URL, value: "http://dsv41-prefill.${NAMESPACE}.svc.cluster.local:${PREFILL_PORT}" }
             - { name: DECODE_URL, value: "http://dsv41-decode.${NAMESPACE}.svc.cluster.local:${DECODE_PORT}" }
             - { name: BOOTSTRAP_PORT, value: "${BOOTSTRAP_PORT}" }
+            # the balancer's request trace in the pod log: one JSON line per request (the client's x-session-id or
+            # x-correlation-id header, timings, status, prefill/decode picks; no prompt or answer text); "" = off
+            - { name: BALANCER_TRACE_FILE, value: /dev/stdout }
           ports:
             - { name: http, containerPort: 8000 }
           resources:
