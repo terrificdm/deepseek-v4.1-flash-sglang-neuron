@@ -1,0 +1,66 @@
+MIME-Version: 1.0
+Content-Type: multipart/mixed; boundary="==DSV41=="
+
+--==DSV41==
+Content-Type: application/node.eks.aws
+
+# nodeadm NodeConfig, merged by the managed node group with the cluster settings it generates itself.
+# localStorage RAID0: the instance-store NVMe SSDs become one RAID0 array (/dev/md/0, mounted at /mnt/k8s-disks/0);
+# kubelet and containerd state move onto it. The PD pods keep the model, the derived caches and the compile caches
+# under /mnt/k8s-disks/0/dsv41 (hostPath).
+---
+apiVersion: node.eks.aws/v1alpha1
+kind: NodeConfig
+spec:
+  instance:
+    localStorage:
+      strategy: RAID0
+
+--==DSV41==
+Content-Type: text/x-shellscript; charset="us-ascii"
+
+#!/bin/bash
+# Host settings the PD servers need that an unprivileged container cannot make (non-namespaced sysctl, host sysfs):
+#   vm.max_map_count=1048576   the prefill engine maps many regions (the repo's scripts/setup_host.sh)
+#   deep CPU idle states off    C1E/C6+ wake-ups cost ~190 us each; decode step 84.0 -> 56.8 ms (serve_pd.sh)
+#   /mnt/k8s-disks/0/dsv41      the data directory, created only once the RAID0 array is mounted (the pods mount it
+#                               with hostPath type Directory, so they never write to the root volume by mistake)
+# A systemd unit applies them at every boot.
+set -euo pipefail
+echo "vm.max_map_count=1048576" > /etc/sysctl.d/99-dsv41.conf
+sysctl -p /etc/sysctl.d/99-dsv41.conf
+cat > /usr/local/sbin/dsv41-node-tuning.sh <<'TUNE'
+#!/bin/bash
+n=0
+for d in /sys/devices/system/cpu/cpu[0-9]*/cpuidle/state[0-9]*; do
+  case "$(cat $d/name 2>/dev/null)" in C1E|C6|C6*|C7*|C8*|C10*) echo 1 > $d/disable 2>/dev/null && n=$((n + 1)) ;; esac
+done
+echo "dsv41-node-tuning: deep C-states disabled on $n cpu states"
+for i in $(seq 1 120); do mountpoint -q /mnt/k8s-disks/0 && break; sleep 5; done
+if mountpoint -q /mnt/k8s-disks/0; then
+  mkdir -p /mnt/k8s-disks/0/dsv41
+  echo "dsv41-node-tuning: /mnt/k8s-disks/0/dsv41 ready ($(df -h --output=size /mnt/k8s-disks/0 | tail -1 | tr -d ' '))"
+else
+  echo "dsv41-node-tuning: /mnt/k8s-disks/0 is not mounted (RAID0 missing): data directory NOT created" >&2
+  exit 1
+fi
+TUNE
+chmod 755 /usr/local/sbin/dsv41-node-tuning.sh
+cat > /etc/systemd/system/dsv41-node-tuning.service <<'UNIT'
+[Unit]
+Description=DSV41 PD node tuning (C-states, data directory on the RAID0 array)
+After=local-fs.target
+
+[Service]
+Type=oneshot
+ExecStart=/usr/local/sbin/dsv41-node-tuning.sh
+RemainAfterExit=yes
+
+[Install]
+WantedBy=multi-user.target
+UNIT
+systemctl daemon-reload
+systemctl enable dsv41-node-tuning.service
+systemctl start --no-block dsv41-node-tuning.service
+
+--==DSV41==--

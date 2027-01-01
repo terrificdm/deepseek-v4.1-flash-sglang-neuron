@@ -3,3 +3,9 @@ __pycache__/
 # local outputs of the scripts
 smoke.json
 *.log
+# local secrets and site values (never commit)
+.env
+site.env
+*.kubeconfig
+kubeconfig
+*.pem

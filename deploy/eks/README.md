@@ -1,0 +1,676 @@
+# Deploy DeepSeek-V4.1-Flash-1214 1P1D on Amazon EKS (trn2, DRA, ALB)
+
+[中文版](README.zh-CN.md)
+
+This guide deploys the 1 prefill + 1 decode service of the [main tutorial](../../README.md) on Amazon EKS, from an
+empty cluster to requests through an Application Load Balancer (ALB). The serving code is the main tutorial's layer 1
+([patches/layer1](../../patches/layer1/README.md)) in a container image. The cluster uses EKS managed node groups,
+the Neuron and EFA Dynamic Resource Allocation (DRA) drivers, and the model in Amazon S3. It follows the
+[Neuron EKS documentation](https://awsdocs-neuron.readthedocs-hosted.com/en/latest/deploy/eks/index.html) and the
+[Amazon EKS user guide](https://docs.aws.amazon.com/eks/latest/userguide/).
+
+The servers, their flags, the model and their measured behaviour are those of the main tutorial. This guide covers
+what changes on Kubernetes: infrastructure, image, manifests and load balancer. Read the main tutorial's
+[Limitations](../../README.md#limitations) first.
+
+> [!IMPORTANT]
+> **What was run and what is documentation only.** Each step has a status line:
+>
+> - **Validated live**: we ran the step with the files of this directory and checked the result
+>   ([What was validated](#what-was-validated)).
+> - **Documentation only**: written from the AWS and Neuron documentation; we did not run it.
+>
+> <!-- VALIDATION: pending. The final docs step replaces this line with the date, the versions and a one-line evidence summary. -->
+
+## Contents
+
+- [Overview](#overview)
+- [What was validated](#what-was-validated)
+- [Prerequisites](#prerequisites)
+- [Parameters](#parameters)
+- [Step 1. IAM roles](#step-1-iam-roles)
+- [Step 2. Cluster and CPU node group](#step-2-cluster-and-cpu-node-group)
+- [Step 3. trn2 launch template](#step-3-trn2-launch-template)
+- [Step 4. Controllers and DRA drivers](#step-4-controllers-and-dra-drivers)
+- [Step 5. trn2 node group on a Capacity Block](#step-5-trn2-node-group-on-a-capacity-block)
+- [Step 6. Build and push the image](#step-6-build-and-push-the-image)
+- [Step 7. Put the model in S3](#step-7-put-the-model-in-s3)
+- [Step 8. Deploy prefill, decode and the balancer](#step-8-deploy-prefill-decode-and-the-balancer)
+- [Step 9. The ALB](#step-9-the-alb)
+- [Step 10. Send requests and validate](#step-10-send-requests-and-validate)
+- [Scaling to more PD sets and Availability Zones](#scaling-to-more-pd-sets-and-availability-zones)
+- [GPU node group (untested)](#gpu-node-group-untested)
+- [Fallback: device plugins instead of DRA](#fallback-device-plugins-instead-of-dra)
+- [Joining existing nodes to EKS](#joining-existing-nodes-to-eks)
+- [Operations](#operations)
+- [Teardown](#teardown)
+- [Troubleshooting](#troubleshooting)
+- [Files](#files)
+- [References](#references)
+
+## Overview
+
+```
+client ──> ALB (internet-facing, HTTP :80, idle timeout 540 s, least outstanding requests)
+             │  target type ip
+             ▼
+        balancer pods ×2 (CPU node group, one per node, :8000)
+             ├──> Service dsv41-prefill :30000 (bootstrap :8998) ──> prefill pod (trn2 node A)
+             └──> Service dsv41-decode  :30001                   ──> decode pod  (trn2 node B)
+        prefill ══ KV over NIXL LIBFABRIC / EFA (16 efa-only interfaces per node) ══> decode
+```
+
+A **PD set** is one prefill pod, one decode pod and the balancers that serve them. A PD set lives in one Availability
+Zone (AZ): EFA traffic does not leave an AZ, and a Capacity Block is in one AZ.
+
+| Part | Kubernetes objects | Where it runs |
+|---|---|---|
+| system components: CoreDNS, AWS Load Balancer Controller | EKS add-ons, Helm release | CPU node group: 2 × m7i.xlarge in the PD set's AZ |
+| Neuron DRA driver, EFA DRA driver | DaemonSets (Helm) | trn2 nodes only |
+| balancer | Deployment with 2 replicas, one per CPU node; PodDisruptionBudget; ClusterIP Service | CPU node group |
+| prefill, decode | one Deployment with one pod each, a headless Service each; 16 Neuron and 16 EFA devices through DRA; model and caches on the node's NVMe RAID0 | trn2 node group: 2 × trn2.48xlarge on a Capacity Block, tainted for these pods |
+| ingress | Ingress of class `alb`, created by the AWS Load Balancer Controller | ALB in two AZs (an ALB needs at least two) |
+
+Why these choices:
+
+- **Managed node groups**: EKS handles the AMI, bootstrap, rolling updates and the drain before a Capacity Block ends
+  ([ML node groups](https://docs.aws.amazon.com/eks/latest/userguide/ml-node-groups.html)).
+- **DRA**: the recommended way for new deployments on Kubernetes 1.34 and later, for Neuron
+  ([Neuron DRA](https://awsdocs-neuron.readthedocs-hosted.com/en/latest/deploy/eks/dra.html)) and for EFA
+  ([Manage EFA devices](https://docs.aws.amazon.com/eks/latest/userguide/device-management-efa.html)).
+- **A CPU node group for everything else**: the trn2 nodes are tainted so that only prefill and decode run there.
+  CoreDNS is an EKS add-on, but its pods run on worker nodes, not in the control plane; it needs nodes without that
+  taint, as do the load balancer controller and the balancer.
+- **Pod networking for prefill and decode, not `hostNetwork`**: the EFA DRA driver refuses a `hostNetwork` pod that
+  claims EFA devices. Each pod gets a VPC address from the VPC CNI. The KV records go over the EFA devices that the
+  claim moves into the pod, with NIXL's LIBFABRIC back end as on bare metal; only NIXL's setup exchange, the bootstrap
+  port and HTTP use TCP over the pod address. The Services are headless, so their names resolve to the pod address
+  and every port of the pod is reachable.
+- **ALB in front of the balancers**: it routes per request, sends each new request to the balancer with the fewest
+  requests in flight, and stops sending to a balancer that is being replaced. This matters once several PD sets share
+  one address ([Scaling](#scaling-to-more-pd-sets-and-availability-zones)).
+
+## What was validated
+
+<!-- VALIDATION: pending. The final docs step fills each row from the evidence (PASS/FAIL under the registered criteria, with numbers); no "pending" may remain. -->
+
+| Item | Status | Evidence |
+|---|---|---|
+| 1. Cluster and nodes: 2 trn2 nodes Ready in the managed node group on the Capacity Block; 16 Neuron and 16 EFA devices published by DRA on each; NVMe RAID0 mounted; 2 CPU nodes Ready in the PD AZ; CoreDNS on both CPU nodes | <!-- VALIDATION: pending (item 1) --> pending | |
+| 2. Image: a container pair on two plain trn2 hosts serves a text request, an image request and the 16 gate prompts with the reference first tokens | <!-- VALIDATION: pending (item 2) --> pending | |
+| 3. Through the ALB: every request example of the main README, and the 16 gate prompts with the reference first tokens | <!-- VALIDATION: pending (item 3) --> pending | |
+| 4. ALB: a non-streamed request silent for more than 60 s completes; a client disconnect mid-stream makes the decode release the request; a rolling restart of the balancer and the drain of a CPU node fail no request | <!-- VALIDATION: pending (item 4) --> pending | |
+| 5. AgentX c16, 15 minutes through the ALB (recorded, no threshold) | <!-- VALIDATION: pending (item 5) --> pending | |
+| 6. The run used this guide's files and commands on new nodes, with no restored derived caches | <!-- VALIDATION: pending (item 6) --> pending | |
+| 7. Security checks before publishing (repository content, IAM, ECR, S3, endpoint, pod privileges) | <!-- VALIDATION: pending (item 7) --> pending | |
+| Documentation only: private subnets with NAT, HTTPS, GPU node group, more PD sets and AZs, device-plugin fallback, joining existing nodes, teardown | documentation only | not run |
+
+## Prerequisites
+
+**AWS**
+
+- An account and Region with trn2.48xlarge capacity. This guide uses one
+  **[Capacity Block for ML](https://docs.aws.amazon.com/AWSEC2/latest/UserGuide/ec2-capacity-blocks.html)** with 2
+  instances. It is in one AZ; the PD set and the CPU nodes go there.
+- **Network (recommended layout)**: a VPC with a **private subnet** in the Capacity Block's AZ for the nodes, and
+  **public subnets in two AZs** for the ALB. The nodes reach AWS through a **NAT gateway** and/or **VPC endpoints**
+  for ECR (`ecr.api`, `ecr.dkr`), S3 (gateway endpoint), STS and EKS Auth (`eks-auth`, used by Pod Identity). Some images
+  come from other registries (Amazon ECR Public for the Neuron chart and the controller, the EKS chart registry for
+  DRANET), which needs the NAT gateway (or copy them into your own ECR). Set
+  `PUBLIC_SUBNETS=false`.
+- **What our validation used instead**: the test VPC had public subnets only and no NAT gateway
+  (`PUBLIC_SUBNETS=true`). EC2 gives no public IPv4 address to an instance launched with more than one network
+  interface, so each trn2 node got an Elastic IP on its primary interface
+  ([scripts/attach-trn2-eip.sh](scripts/attach-trn2-eip.sh), a *validation-only* step). The CPU nodes got public
+  addresses from the subnet. Do not copy this to production.
+- IAM permissions to create IAM roles and policies, an EKS cluster and node groups, a launch template, a security
+  group and an ECR repository, and to write to the model bucket.
+- Service quotas for 2 On-Demand m7i.xlarge instances and one ALB (the Capacity Block covers the trn2 instances).
+
+**Control host** (where you run the commands; Linux x86_64)
+
+- AWS CLI v2 with credentials for the account, `jq`, `git`, `curl`, `envsubst` (gettext), `python3`.
+- `eksctl`, `kubectl`, `helm`: [scripts/install-tools.sh](scripts/install-tools.sh) installs pinned release binaries
+  into `~/.local/bin` and checks each against its published checksum (ends with `INSTALL_TOOLS OK`).
+
+**Image build host**: Linux x86_64 with Docker (buildx) and about 80 GB free under Docker's root, with outbound
+access to GitHub, PyPI and download.pytorch.org. The build needs no Neuron device; a trn2 node works. The image check
+and the bare-metal smoke test (Step 6) need trn2 hosts.
+
+**Versions**
+
+| Component | Version |
+|---|---|
+| Amazon EKS | Kubernetes 1.37; add-ons VPC CNI, CoreDNS, kube-proxy, Pod Identity Agent pinned in [scripts/01-create-cluster.sh](scripts/01-create-cluster.sh) |
+| trn2 node AMI | EKS-optimized AL2023 Neuron AMI (`AL2023_x86_64_NEURON`) for 1.37; release read from SSM at create time <!-- FILL: release used --> |
+| Neuron DRA driver | `oci://public.ecr.aws/neuron/neuron-helm-chart` 1.12.1 (driver 1.5.1) |
+| EFA DRA driver (DRANET) | `eks/aws-dranet` 1.0.4 (driver v1.2.0-eksbuild.50) |
+| AWS Load Balancer Controller | `eks/aws-load-balancer-controller` 3.8.0 |
+| eksctl / kubectl / helm | v0.234.0 / v1.37.4 / v3.22.2 |
+| Image base | Neuron torch-neuronx DLC for SDK 2.34.0, pinned by digest ([image/README.md](image/README.md)) |
+| Serving code | qingzwang/sglang-neuron `6b157ec` + layer 1, as in the main tutorial ([config/versions.env](../../config/versions.env)) |
+
+Neuron SDK 2.34.1 exists, with its own DLCs. This guide stays on 2.34.0: the plugin pins the torch-neuronx functions
+it wraps by hash (main tutorial, [Prerequisites](../../README.md#prerequisites)). Test before moving to 2.34.1.
+
+## Parameters
+
+Every site value is a parameter in one file. Copy [scripts/env.example](scripts/env.example) **outside the
+repository**, fill it in, and point `EKS_ENV` at it in every shell:
+
+```bash
+git clone https://github.com/terrificdm/deepseek-v4.1-flash-sglang-neuron.git && cd deepseek-v4.1-flash-sglang-neuron
+cp deploy/eks/scripts/env.example ~/dsv41-eks.env && vi ~/dsv41-eks.env
+export EKS_ENV=~/dsv41-eks.env
+set -a; source $EKS_ENV; set +a                   # the variables below ($AWS_REGION, $NAMESPACE, ...) in this shell
+bash deploy/eks/scripts/install-tools.sh          # INSTALL_TOOLS OK
+```
+
+| Variable | Meaning |
+|---|---|
+| `AWS_REGION`, `CLUSTER_NAME`, `K8S_VERSION` | Region, cluster name, Kubernetes version (1.37) |
+| `VPC_ID`, `PD_AZ`, `PD_SUBNET_ID` | the VPC; the AZ of the Capacity Block and its subnet (CPU and trn2 nodes go there) |
+| `ALT_AZ`, `ALT_SUBNET_ID` | a second AZ and subnet (the cluster and the ALB need two AZs) |
+| `PUBLIC_SUBNETS` | `false` for private subnets with NAT (recommended); `true` for the public-subnet variant |
+| `ADMIN_CIDR` | the only address range that reaches the cluster API endpoint and the ALB |
+| `CPU_INSTANCE_TYPE`, `CPU_NODES` | CPU node group (m7i.xlarge × 2) |
+| `TRN2_INSTANCE_TYPE`, `TRN2_NODES`, `TRN2_CAPACITY_RESERVATION_ID` | trn2 node group and the Capacity Block ID |
+| `TRN2_SSH_KEY_NAME` | optional break-glass SSH key; port 22 then opens to `ADMIN_CIDR` only |
+| `TRN2_EIP_ALLOCATION_IDS` | public-subnet variant only: Elastic IPs for the trn2 nodes |
+| `MODEL_S3_URI` | S3 prefix of the model files and their `SHA256SUMS` (ends with `/`) |
+| `IMAGE_URI` | the serving image in your ECR repository, pinned by digest (`...@sha256:...`) |
+| `VISION` | image input `on` or `off` |
+| `NAMESPACE` | Kubernetes namespace of the serving stack (`dsv41`) |
+| `LBC_CHART_VERSION`, `NEURON_HELM_CHART_VERSION`, `DRANET_CHART_VERSION` | pinned chart versions |
+
+The scripts read the account ID from `aws sts get-caller-identity`; it is not stored in the file. Every script ends
+with one line `<NAME> OK` (or a check result); stop when it does not.
+
+## Step 1. IAM roles
+
+**Status:** <!-- VALIDATION: pending (items 1, 7) --> pending
+
+```bash
+bash deploy/eks/iam/create-iam.sh            # CREATE_IAM OK
+```
+
+[iam/create-iam.sh](iam/create-iam.sh) creates the roles with least privilege:
+
+| Role | Used by | Permissions |
+|---|---|---|
+| `<cluster>-node-cpu`, `<cluster>-node-trn2` | EC2 nodes | `AmazonEKSWorkerNodePolicy`, `AmazonEC2ContainerRegistryPullOnly` (no CNI, SSM or S3 rights) |
+| `<cluster>-vpc-cni` | VPC CNI (`kube-system/aws-node`) through Pod Identity | `AmazonEKS_CNI_Policy` |
+| `<cluster>-aws-lbc` | AWS Load Balancer Controller through Pod Identity | the controller's published policy v3.8.0 ([iam/](iam/), checked by sha256) |
+| `<cluster>-model-reader` | prefill and decode pods (`<namespace>/dsv41-pd`) through Pod Identity | `s3:GetObject` on the model prefix, `s3:ListBucket` limited to it |
+
+Account-specific side effect seen in the test account: an account compliance automation (an SSM onboarding Lambda)
+attached `AmazonSSMManagedInstanceCore` to the node role after the nodes launched. The script does not add it. Pods
+cannot use the node role (IMDSv2 hop limit 1), so this was left in place; check whether your account does the same.
+
+Each Pod Identity trust policy accepts only the EKS Pod Identity service for this account and this cluster, and only
+the one namespace and service account. eksctl creates the cluster service role.
+
+## Step 2. Cluster and CPU node group
+
+**Status:** <!-- VALIDATION: pending (item 1) --> pending
+
+```bash
+bash deploy/eks/scripts/01-create-cluster.sh    # CREATE_CLUSTER OK
+aws eks update-kubeconfig --region $AWS_REGION --name $CLUSTER_NAME   # if eksctl did not write it
+```
+
+[cluster/cluster.yaml.tpl](cluster/cluster.yaml.tpl) (eksctl) creates:
+
+- the EKS 1.37 control plane in your VPC, **public endpoint limited to `ADMIN_CIDR`**, private endpoint on (nodes
+  reach the API inside the VPC);
+- authentication by **EKS access entries** only (the identity that runs eksctl becomes cluster admin; add other
+  principals as access entries); **EKS Pod Identity** instead of IRSA (no OIDC provider);
+- the managed add-ons, pinned: Pod Identity Agent, **VPC CNI** (1.18.5 or later is needed for `efa-only` interfaces;
+  on its own Pod Identity role), kube-proxy, **CoreDNS** with 2 replicas on the CPU nodes, one per node;
+- the **CPU managed node group**: 2 × m7i.xlarge, label `dsv41.io/pool=cpu`, only in `PD_AZ`, 200 GiB encrypted
+  gp3 root volume (the balancer runs from the serving image), IMDSv2 with hop limit 1 so pods cannot read the node
+  role.
+
+Both CPU nodes are in the PD set's AZ, so balancer-to-server traffic stays in one AZ. Two nodes, because with one a
+node update or failure stops the balancer and CoreDNS together.
+
+The script checks the cluster, the endpoint, the access entry, the add-ons, the CPU nodes and the CoreDNS placement.
+Control-plane logging to CloudWatch is off in the template; turn it on for production (the template shows how).
+
+Measured: <!-- FILL: minutes to CREATE_CLUSTER OK -->.
+
+## Step 3. trn2 launch template
+
+**Status:** <!-- VALIDATION: pending (item 1) --> pending
+
+```bash
+bash deploy/eks/scripts/02-trn2-launch-template.sh   # TRN2_LAUNCH_TEMPLATE OK
+```
+
+It creates the EFA security group `<cluster>-trn2-efa` (all traffic to and from itself; EFA needs both directions)
+and the launch template `<cluster>-trn2` ([nodegroup/launch-template-data.json.tpl](nodegroup/launch-template-data.json.tpl)):
+
+| Setting | Value | Why |
+|---|---|---|
+| `InstanceMarketOptions.MarketType` | `capacity-block` | required for a Capacity Block |
+| `CapacityReservationTarget` | `TRN2_CAPACITY_RESERVATION_ID` | the reservation to launch into |
+| `InstanceType` | `trn2.48xlarge` | must match the reservation |
+| network interfaces | card 0 device 0: `interface` (primary, IP traffic); card 0 device 1 and cards 1-15 device 0: `efa-only`; each with the cluster security group and the EFA group | 16 EFA devices, as on the main tutorial's nodes, and one interface that uses an IP address. eksctl's `efaEnabled` cannot create `efa-only` interfaces |
+| metadata | IMDSv2 required, hop limit 1 | pods cannot read the node role |
+| root volume | 100 GiB gp3, encrypted | the data goes to the NVMe RAID0 |
+| user data, nodeadm `NodeConfig` ([nodegroup/user-data.mime](nodegroup/user-data.mime)) | `localStorage.strategy: RAID0` | the instance-store NVMe drives as one RAID0 on `/mnt/k8s-disks/0` (about 6.9 TB); the pods keep model and caches under `/mnt/k8s-disks/0/dsv41` |
+| user data, shell part | `vm.max_map_count=1048576`, deep CPU idle states off, the data directory created once the RAID0 is mounted | what the main tutorial sets on the host; an unprivileged container cannot set either (deep idle states off: decode step 84.0 → 56.8 ms in the plugin's measurements) |
+
+No AMI is set in the template: the node group's AMI type picks the EKS AL2023 Neuron AMI, which has the Neuron
+driver and the EFA software.
+
+## Step 4. Controllers and DRA drivers
+
+**Status:** <!-- VALIDATION: pending (item 1) --> pending
+
+```bash
+bash deploy/eks/scripts/04-install-controllers.sh    # INSTALL_CONTROLLERS OK
+```
+
+[scripts/04-install-controllers.sh](scripts/04-install-controllers.sh) installs, pinned:
+
+- the Pod Identity associations for the load balancer controller and for the PD pods' service account `dsv41-pd`
+  (the namespace and service account are created here);
+- the **AWS Load Balancer Controller** (2 replicas on the CPU nodes, Pod Identity, no IRSA annotation);
+- the **Neuron DRA driver**, as the Neuron documentation installs it:
+  `helm upgrade --install neuron-helm-chart oci://public.ecr.aws/neuron/neuron-helm-chart --set "draDriver.enabled=true"`.
+  With DRA on, the chart renders no Neuron device plugin. The chart also installs the Neuron node problem detector
+  (privileged, as upstream requires, with recovery off);
+- the **EFA DRA driver** (DRANET), as the EKS documentation installs it (`helm install aws-dranet eks/aws-dranet -n kube-system`),
+  plus a toleration for the trn2 taint: `--set 'tolerations[0].key=aws.amazon.com/neuron' --set 'tolerations[0].operator=Exists'
+  --set 'tolerations[0].effect=NoSchedule'`. The chart tolerates no custom taint by default, so without this its DaemonSet
+  never runs on the tainted trn2 nodes and they publish no EFA devices. It creates the DeviceClass `efa.networking.k8s.aws`
+  (driver `dra.net`).
+
+Do not install the Neuron device plugin or the EFA device plugin on these nodes: a node uses device plugins or DRA,
+not both.
+
+The PD pods request their devices with one `ResourceClaimTemplate`
+([manifests/10-resourceclaimtemplate.yaml.tpl](manifests/10-resourceclaimtemplate.yaml.tpl)): 16 devices of class
+`neuron.aws.com` with `NeuronConfig` `logicalNeuronCore: 2` (the 64 logical cores the servers use), and 16 devices
+of class `efa.networking.k8s.aws`. Each pod also requests `hugepages-2Mi` (EFA needs hugepages; the EFA installer
+on the AMI reserves them at boot), sized at deploy time to what the node reports.
+
+## Step 5. trn2 node group on a Capacity Block
+
+**Status:** <!-- VALIDATION: pending (item 1) --> pending
+
+The Capacity Block must be active and have the instances free.
+
+```bash
+bash deploy/eks/scripts/03-create-trn2-nodegroup.sh 2    # TRN2_NODEGROUP OK 2/2
+```
+
+[scripts/03-create-trn2-nodegroup.sh](scripts/03-create-trn2-nodegroup.sh) creates the managed node group from
+[nodegroup/trn2-nodegroup.json.tpl](nodegroup/trn2-nodegroup.json.tpl): capacity type `CAPACITY_BLOCK`, AMI type
+`AL2023_x86_64_NEURON` at the release it reads from SSM, only the subnet in `PD_AZ`, minimum 0 and maximum 2, the
+launch template of Step 3, label `dsv41.io/pool=trn2`, taint `aws.amazon.com/neuron=true:NoSchedule`.
+<!-- FILL: why nodeRepairConfig is disabled in trn2-nodegroup.json.tpl, or drop this comment -->
+With `PUBLIC_SUBNETS=true` it runs [scripts/attach-trn2-eip.sh](scripts/attach-trn2-eip.sh) (**validation only**;
+skip it with private subnets). It then waits for the nodes and runs
+[scripts/check-trn2-node.sh](scripts/check-trn2-node.sh) on each: Ready, label, taint, AZ, capacity type,
+`hugepages-2Mi`, 16 Neuron and 16 EFA devices in the DRA `ResourceSlice`s, the RAID0 mounted at `/mnt/k8s-disks/0`,
+the data directory, `vm.max_map_count`, the idle states (`CHECK_TRN2_NODE PASS <node>`).
+
+Then tell each node which role it serves. The prefill and decode Deployments select this label, so each role's
+node-local data stays on its node across restarts:
+
+```bash
+kubectl get nodes -l dsv41.io/pool=trn2
+bash deploy/eks/scripts/label-pd-node.sh <node A> prefill
+bash deploy/eks/scripts/label-pd-node.sh <node B> decode
+```
+
+**Capacity Block end**: EKS adds a scheduled action to the node group's Auto Scaling group that scales it to 0
+**40 minutes before the reservation ends**; EC2 starts terminating the instances 30 minutes before the end. Do not
+edit or delete that action. A new node starts cold (Step 8), so plan starts with that time in mind.
+
+Measured: <!-- FILL: minutes from create to both nodes passing check-trn2-node.sh -->.
+
+## Step 6. Build and push the image
+
+**Status:** <!-- VALIDATION: pending (item 2) --> pending
+
+This step needs no cluster; run it at any time before Step 8. On the build host, from a checkout of this repository:
+
+```bash
+export AWS_REGION=<region> IMAGE_TAG=6b157ec-layer1-sdk2.34.0-$(date -u +%Y%m%dT%H%MZ)
+bash deploy/eks/image/build_push.sh all     # BUILD_OK ..., IMAGE_CHECK_OK, PUSH_OK <repository URI>:<tag> <digest>
+```
+
+[image/](image/README.md) describes the image. In short:
+
+- base: the Neuron torch-neuronx DLC for SDK 2.34.0, pinned by digest, with the same Neuron package versions as the
+  DLAMI of the main tutorial;
+- the software of the main tutorial's [Step 3](../../README.md#step-3-install-the-software) and
+  [layer 1](../../README.md#apply-the-patches), installed by [image/setup_image.sh](image/setup_image.sh) (the
+  container counterpart of `scripts/setup_node.sh`) at the pins of `config/versions.env`, with the same checks;
+- no model weights, no node-local data, no credentials;
+- ECR repository: private, immutable tags, scan on push, KMS encryption; each build gets a new tag.
+
+Set `IMAGE_URI` in your `EKS_ENV` file to the `<repository URI>@sha256:<digest>` that `PUSH_OK` prints. `check`
+runs on a trn2 host; if you build elsewhere, run the steps separately (see [image/README.md](image/README.md)).
+
+**Smoke test on bare metal** (optional, before the cluster uses the image): [image/smoke_baremetal.sh](image/smoke_baremetal.sh)
+runs the image as a real PD pair on two plain trn2 hosts: host networking, the 16 Neuron and 16 EFA devices passed
+in, `IPC_LOCK` only, NIXL over LIBFABRIC, started with the plugin's `serve_pd.sh` exactly as on the DLAMI. We ran it
+on the main tutorial's two nodes before they were replaced, with
+[validate/baremetal_checks.py](validate/baremetal_checks.py) and `run_api_checks.sh` (Step 10).
+<!-- FILL: the command sequence actually used (prepare / serve / balancer / ready) and its markers -->
+
+Measured: build <!-- FILL --> min, push <!-- FILL --> min, pull on a trn2 node <!-- FILL --> min.
+
+## Step 7. Put the model in S3
+
+**Status:** <!-- VALIDATION: pending (item 3) --> pending for the S3 prefix read by the pods; documentation only for
+the download and the bucket creation <!-- FILL: confirm -->
+
+The pods copy the model from `MODEL_S3_URI` to the node's NVMe and check every file against `SHA256SUMS` at that
+prefix. Put it there once, from a Linux machine with about 520 GB free under `/mnt/nvme` (for example a trn2 node of
+the main tutorial), as root:
+
+```bash
+# bucket (skip if you have one): private, encrypted, TLS only
+aws s3api create-bucket --bucket <bucket> --region $AWS_REGION --create-bucket-configuration LocationConstraint=$AWS_REGION
+aws s3api put-public-access-block --bucket <bucket> --public-access-block-configuration \
+  BlockPublicAcls=true,IgnorePublicAcls=true,BlockPublicPolicy=true,RestrictPublicBuckets=true
+# plus a bucket policy that denies aws:SecureTransport=false
+
+# download at the pinned revision and check (main tutorial, Step 2), then the checksum list and the upload
+bash scripts/download_model.sh --sha256                       # MODEL_OK
+cd /mnt/nvme/dsv41/models/DeepSeek-V4.1-Flash-1214
+find . -type f ! -path './.cache/*' ! -path '*/__pycache__/*' -printf '%P\n' | sort | xargs -d '\n' sha256sum > /tmp/SHA256SUMS
+wc -l /tmp/SHA256SUMS                                          # 85
+aws s3 sync . $MODEL_S3_URI --exclude '.cache/*' --exclude '*__pycache__*'
+aws s3 cp /tmp/SHA256SUMS ${MODEL_S3_URI}SHA256SUMS
+```
+
+- 85 files, 510,311,320,090 bytes, revision `1589ebaa` ([config/model.lock.json](../../config/model.lock.json)).
+  The Hugging Face download cache (`.cache/`) and `__pycache__` are tool files, not model content.
+- The pods read the prefix through the `<cluster>-model-reader` role (Step 1); nothing else has access.
+
+Measured: copy from S3 to one node <!-- FILL --> min.
+
+## Step 8. Deploy prefill, decode and the balancer
+
+**Status:** <!-- VALIDATION: pending (items 3, 6) --> pending
+
+```bash
+bash deploy/eks/scripts/05-deploy-workloads.sh all     # DEPLOY OK all
+kubectl -n $NAMESPACE get pods -o wide -w
+```
+
+[scripts/05-deploy-workloads.sh](scripts/05-deploy-workloads.sh) renders and applies, in this order:
+
+| Part | Objects ([manifests/](manifests/)) |
+|---|---|
+| `pd` | ConfigMaps `dsv41-pd-config` (`VISION`) and `dsv41-pd-scripts` ([pd-start.sh](manifests/pd-start.sh), [fetch-model.sh](manifests/fetch-model.sh)); the `ResourceClaimTemplate`; the prefill and decode Deployments and their headless Services ([20-pd-server.yaml.tpl](manifests/20-pd-server.yaml.tpl)) |
+| `ingress` | the ALB Ingress ([40-ingress.yaml.tpl](manifests/40-ingress.yaml.tpl), Step 9), first, so that the balancer pods get their ALB readiness gate |
+| `balancer` | the balancer Deployment, its PodDisruptionBudget and its Service ([30-balancer.yaml.tpl](manifests/30-balancer.yaml.tpl)) |
+
+Each PD pod runs three containers in turn:
+
+1. `fetch-model` (AWS CLI image, Pod Identity): `aws s3 sync` of the model to `/mnt/k8s-disks/0/dsv41/models`, then
+   every file against `SHA256SUMS` (`FETCH_MODEL OK`). A node that already holds a verified copy skips it.
+2. `prepare` (serving image): the node-local data of the main tutorial's
+   [Step 5](../../README.md#step-5-build-the-node-local-data): the prefill's token map; the decode's weight stores
+   (about 25 minutes, 1.1 TB). Skipped when already complete.
+3. `server`: writes `pd.env` the way `write_pd_env.sh`, `set_api.sh on` and `set_vision.sh` write it on the DLAMI,
+   then starts the plugin's `serve_pd.sh <role>`. The `startupProbe` allows 150 minutes; readiness is `/health`,
+   liveness a TCP check (`/health` can be slow during a 1M-token prefill).
+
+Placement and security: the PD pods select `dsv41.io/pool=trn2` and their `dsv41.io/pd-role`, tolerate the Neuron
+taint, and never share a node. They run without privileges: all capabilities dropped except `IPC_LOCK` (locked memory
+for EFA and Neuron DMA), no privilege escalation, the `RuntimeDefault` seccomp profile, no Kubernetes API token. The
+devices come from the DRA claim. The node-local data is mounted one subdirectory at a time from the RAID0 (a mount
+over the image's software directories would hide it). The balancer has no capabilities at all.
+
+Image input: `VISION=on` in the `EKS_ENV` file (our run; as in [Images on or off](../../README.md#images-on-or-off)).
+To change it, set `VISION`, run `05-deploy-workloads.sh pd` and restart the two PD Deployments.
+
+Start times on new nodes (model copy, decode stores, prefill weight cache, compilation):
+<!-- FILL: measured per phase and total; whether the compile cache was compiled or restored (and if restored, say so plainly) -->.
+A restart on the same nodes with the data still on NVMe: <!-- FILL -->.
+
+## Step 9. The ALB
+
+**Status:** <!-- VALIDATION: pending (item 4) --> pending for HTTP; documentation only for HTTPS
+
+`05-deploy-workloads.sh ingress` (part of `all`) applies the Ingress and prints the ALB's attributes. The AWS Load
+Balancer Controller creates an ALB with:
+
+| Setting | Value | Why |
+|---|---|---|
+| `scheme` | `internet-facing` | reachable from outside the VPC |
+| `inbound-cidrs` | `ADMIN_CIDR` | only your addresses reach it |
+| `subnets` | `ALT_SUBNET_ID`, `PD_SUBNET_ID` | an ALB needs two AZs; the balancers run in `PD_AZ` |
+| `target-type` | `ip` | the ALB sends to the balancer pods directly; pod readiness gates hold a new pod until the ALB sees it healthy |
+| listener | HTTP 80 | see HTTPS below |
+| health check | `/health`, every 10 s | the balancer answers without calling the servers |
+| `idle_timeout.timeout_seconds` | 540 | below the balancer's keep-alive of 600 s |
+| `load_balancing.algorithm.type` | `least_outstanding_requests` | a new request goes to the balancer with the fewest in flight |
+| `deregistration_delay.timeout_seconds` | 900 | a balancer being replaced keeps its streams that long |
+| `routing.http.drop_invalid_header_fields.enabled` | true | drops malformed headers |
+
+**Idle timeout and long requests.** The balancer (uvicorn) keeps an idle connection open for 600 s, a fixed value in
+its code. AWS recommends an application idle timeout longer than the ALB's; otherwise the ALB can send a request on a
+connection the balancer has just closed, and the client gets 502. So the ALB's idle timeout is 540 s. The ALB closes
+a connection on which no byte has moved for 540 s: **a non-streamed request whose answer takes longer than that is
+cut**. Stream long generations (`"stream": true`); the events keep the connection active.
+
+**Rolling updates and drains.** The ALB learns that a pod is going away at the same time as the pod gets its stop
+signal. Each balancer pod therefore sleeps 30 s in `preStop`, so the ALB stops sending it new requests, and then has
+900 s (`terminationGracePeriodSeconds`, equal to the deregistration delay) to finish its streams. The Deployment
+replaces one pod at a time (`maxUnavailable: 0`), and the PodDisruptionBudget keeps one balancer running during a
+node drain.
+
+```bash
+kubectl -n $NAMESPACE get ingress dsv41     # ADDRESS: the ALB DNS name, after 2-3 minutes
+ALB_URL=http://<ALB DNS name>
+curl -s $ALB_URL/health
+```
+
+**HTTPS** (documentation only, not run: we had no domain or certificate). With a domain and an ACM certificate in the
+same Region, add to the Ingress `alb.ingress.kubernetes.io/certificate-arn: <certificate ARN>`,
+`alb.ingress.kubernetes.io/listen-ports: '[{"HTTP": 80}, {"HTTPS": 443}]'`,
+`alb.ingress.kubernetes.io/ssl-redirect: "443"` and an `alb.ingress.kubernetes.io/ssl-policy`, point a DNS record
+at the ALB, and use `https://<your domain>`.
+
+## Step 10. Send requests and validate
+
+**Status:** <!-- VALIDATION: pending (items 3, 4, 5) --> pending
+
+Every request example of the main tutorial works against the ALB. Set
+
+```bash
+U=$ALB_URL
+M=deepseek-ai/DeepSeek-V4.1-Flash
+```
+
+in place of the `U` of the main tutorial's [Step 7](../../README.md#step-7-send-requests): chat, thinking, tool
+calls, client-side structured output, images, `/v1/messages`, `/v1/responses`.
+
+[validate/](validate/README.md) holds the checks we ran; each ends with `<NAME>_OK` or `<NAME>_FAILED <checks>`:
+
+```bash
+bash deploy/eks/validate/cluster_checks.sh <dir>                  # item 1
+PYTHON=<venv with openai 3.76.1 and anthropic 2.25.0>/bin/python \
+  bash deploy/eks/validate/run_api_checks.sh $ALB_URL <dir> <ids dir> <carrots.jpeg> <model meta dir>   # item 3
+python3 deploy/eks/validate/alb_checks.py cfg --ingress dsv41 --out <dir>          # item 4: settings
+python3 deploy/eks/validate/alb_checks.py silent --url $ALB_URL --out <dir>
+python3 deploy/eks/validate/alb_checks.py disconnect --url $ALB_URL --decode-selector <selector> --out <dir>
+python3 deploy/eks/validate/alb_checks.py rollout --url $ALB_URL --balancer dsv41-balancer --balancer-selector <selector> --out <dir>
+python3 deploy/eks/validate/alb_checks.py drain --url $ALB_URL --balancer-selector <selector> --out <dir>
+ALB_URL=$ALB_URL MODEL_META=<model meta dir> bash deploy/eks/validate/agentx_c16.sh <work dir> <dir>   # item 5
+```
+
+<!-- FILL: the exact selectors and arguments used, from the evidence -->
+
+- `run_api_checks.sh` runs, in this order, the 16 gate prompts (`gate_first.py`: `/generate` with the prompt token
+  ids, temperature 0, one new token, compared with [validate/gate_reference.json](validate/gate_reference.json)),
+  every README request example (`readme_examples.py`; the test image is the checkpoint's
+  `inference/examples/images/carrots.jpeg`), the README's structured-output script and its smoke test. The gate
+  prompts' token-id files are test data of the plugin's test tooling and are not in this repository:
+  `gate_first.py` is a regression check for operators that have them.
+- `<model meta dir>`: the checkpoint's files without the weights
+  (`aws s3 sync $MODEL_S3_URI <dir> --exclude '*.safetensors'`), used as the client tokenizer.
+- `alb_checks.py` needs `kubectl` access (it watches the decode log, restarts the balancer, drains a CPU node).
+
+Results: <!-- FILL: per item, numbers and PASS/FAIL under the registered criteria; any post-measurement relaxation labelled as such -->
+
+## Scaling to more PD sets and Availability Zones
+
+**Status:** documentation only
+
+A PD set is one prefill node and one decode node in one AZ, with its own balancer. **A PD set never spans AZs**: the
+KV hand-off runs over EFA, which stays inside one AZ.
+
+To serve more traffic, add PD sets:
+
+- **Another PD set in the same AZ**: two more trn2 nodes (a larger node group or a second one) labelled for the new
+  set, and a second copy of the manifests with their own names (prefill, decode, Services, balancer). One balancer
+  Deployment serves one PD set: its `PREFILL_URL` and `DECODE_URL` point at that set's Services.
+- **A PD set in another AZ**: in that AZ, a trn2 node group on capacity there and a CPU node group for its balancers;
+  the set's balancer Deployment selects that AZ (`topology.kubernetes.io/zone`). Add the AZ's subnet to the ALB
+  subnets.
+- **One ALB for all sets**: give the balancer pods of every set one shared label and point the Ingress at one
+  Service that selects them all. The balancers of all sets are then targets of one target group, and
+  `least_outstanding_requests` sends each new request to the balancer, of any set, with the fewest requests in flight.
+  (Several target groups behind one rule split traffic by fixed weights, not by load.) The ALB itself may send a
+  request to a balancer in another AZ; only the traffic inside a PD set must stay in one AZ.
+
+Balancer replicas share no state (each request gets a random bootstrap room), so a set can run more replicas.
+
+## GPU node group (untested)
+
+**Status:** documentation only. We ran no GPU nodes.
+
+In a mixed cluster each accelerator type gets its own managed node group with its own label and taint, so each pod
+lands only where it asks to. [nodegroup/gpu-nodegroup.example.json.tpl](nodegroup/gpu-nodegroup.example.json.tpl) is
+an untested example: AMI type `AL2023_x86_64_NVIDIA`, label `dsv41.io/pool=gpu`, taint `nvidia.com/gpu`.
+
+- Devices: the NVIDIA DRA driver for GPUs (or the NVIDIA device plugin) and, for EFA, the EFA DRA driver with a launch
+  template like Step 3's ([Manage NVIDIA GPUs](https://docs.aws.amazon.com/eks/latest/userguide/device-management-nvidia.html),
+  [EFA and GPU alignment](https://docs.aws.amazon.com/eks/latest/userguide/device-management-efa.html)).
+- On a Capacity Block, use the launch-template pattern of Step 3 and capacity type `CAPACITY_BLOCK`.
+- This guide's image runs on Neuron only; GPU workloads need their own image.
+
+## Fallback: device plugins instead of DRA
+
+**Status:** documentation only
+
+Use device plugins only where DRA is not available (Kubernetes before 1.34, or a node image without DRA support). A
+node uses device plugins or DRA drivers, never both.
+
+- Neuron: the Neuron Helm chart with its device plugin (and the scheduler extension for connected devices), see
+  [Neuron Helm chart](https://awsdocs-neuron.readthedocs-hosted.com/en/latest/deploy/eks/helm-chart.html) and
+  [Kubernetes setup](https://awsdocs-neuron.readthedocs-hosted.com/en/latest/deploy/eks/setup.html). LNC 2 is the
+  trn2 default.
+- EFA: `helm install efa eks/aws-efa-k8s-device-plugin -n kube-system`.
+- In the PD pods, replace the resource claim by `aws.amazon.com/neuron: 16`, `vpc.amazonaws.com/efa: 16` and
+  `hugepages-2Mi` in both `requests` and `limits`. With the device plugin, `hostNetwork` is possible again.
+
+## Joining existing nodes to EKS
+
+**Status:** documentation only
+
+Instead of replacing existing instances with a managed node group, you can join them to the cluster as
+**self-managed nodes**. In outline:
+
+1. The instance needs a kubelet set up for the cluster. The simple way is an EKS-optimized AMI: on AL2023, nodeadm
+   reads a `NodeConfig` (cluster name, API endpoint, certificate authority, service CIDR) from user data
+   ([Create self-managed Amazon Linux nodes](https://docs.aws.amazon.com/eks/latest/userguide/launch-workers.html));
+   for Ubuntu, Canonical publishes EKS images
+   ([Create self-managed Ubuntu Linux nodes](https://docs.aws.amazon.com/eks/latest/userguide/launch-node-ubuntu.html)).
+   An instance on another image, such as the main tutorial's DLAMI, must be re-imaged or have the node components
+   installed by you.
+2. Give the instance a node IAM role and create an **access entry** of type `EC2_LINUX` for that role
+   ([Create access entries](https://docs.aws.amazon.com/eks/latest/userguide/creating-access-entries.html)).
+3. Security groups: the node must reach the cluster security group; keep the EFA self-referencing group.
+4. Apply the host settings of Step 3 (RAID0, `vm.max_map_count`, idle states), install the DRA drivers (Step 4), label
+   and taint the node as in Step 5, and deploy Step 8 unchanged.
+
+You then own the node lifecycle: AMI and kubelet updates, drains, and the scale-down before a Capacity Block ends
+(EKS does it only for managed node groups; see the self-managed steps in
+[ML node groups](https://docs.aws.amazon.com/eks/latest/userguide/ml-node-groups.html) and the AWS Node Termination
+Handler). For servers outside AWS, see
+[Amazon EKS Hybrid Nodes](https://docs.aws.amazon.com/eks/latest/userguide/hybrid-nodes-overview.html).
+
+## Operations
+
+| Situation | What to do |
+|---|---|
+| Restart the servers | `kubectl -n $NAMESPACE rollout restart deployment/dsv41-prefill deployment/dsv41-decode`; they start on the same nodes and reuse the model and caches on NVMe <!-- FILL: measured restart time --> |
+| Switch image input | set `VISION`, `05-deploy-workloads.sh pd`, restart both PD Deployments |
+| Update the balancer | `kubectl -n $NAMESPACE rollout restart deployment/dsv41-balancer`; streams in flight finish |
+| A trn2 node is replaced | its NVMe is empty: label the new node (`label-pd-node.sh`); the pod copies the model and starts cold. Public-subnet variant: run `attach-trn2-eip.sh` again |
+| Capacity Block ends | EKS scales the trn2 node group to 0 40 minutes before the end; to choose the moment, run `03-create-trn2-nodegroup.sh 0` earlier |
+| Logs | `kubectl -n $NAMESPACE logs deploy/dsv41-prefill` (and `-c fetch-model`, `-c prepare`); server logs also under `/mnt/k8s-disks/0/dsv41/*/logs` on the node |
+
+## Teardown
+
+**Status:** documentation only (we left the resources running)
+
+```bash
+bash deploy/eks/scripts/teardown.sh --yes
+```
+
+[scripts/teardown.sh](scripts/teardown.sh) deletes, in reverse order: the Ingress (the controller removes the ALB, its
+target group and security groups) and the namespace; the trn2 node group, the launch template and the EFA security
+group; the cluster with the CPU node group and the add-ons; the IAM roles and the controller policy. It does not
+touch the model bucket, the ECR repository, the Capacity Block or Elastic IPs: delete or release those yourself.
+
+## Troubleshooting
+
+| Symptom | Cause and fix |
+|---|---|
+| A PD pod stays `Pending`, its resource claim is not allocated | the node publishes no devices (`kubectl get resourceslices`), a DeviceClass is missing, or the node runs a device plugin |
+| A PD pod fails with `pod ... using host network can not claim host devices` | a `hostNetwork` pod claimed EFA devices through DRA; the PD pods must use pod networking |
+| A PD pod requesting `hugepages-2Mi` stays `Pending` | the node has no EFA interface, or the request is above the node's `hugepages-2Mi` allocatable |
+| The trn2 node group reports launch errors | the Capacity Block is not active or has no free instance, or the subnet is not in its AZ |
+| The trn2 nodes join but cannot pull images or read S3 | no outbound path: NAT gateway or VPC endpoints (or, public-subnet variant, no Elastic IP yet) |
+| The KV hand-off fails (`Decode transfer failed`) | the EFA security group lacks the self-referencing inbound or outbound rule |
+| The ALB returns 502 now and then | the ALB idle timeout is not below the balancer's keep-alive of 600 s |
+| A long non-streamed request ends with 504 or a closed connection | it was silent for longer than the ALB idle timeout (540 s): stream it |
+| The prefill stops during its first warm-up | `SGLANG_WARMUP_TIMEOUT` must be 3600 (the pods set it) |
+| `/v1/responses` is missing | `pd.env` lacks the two lines of `set_api.sh on`; `pd-start.sh` runs it at every start |
+
+<!-- FILL: add rows for the problems met during the live run. -->
+
+Server-side problems: the main tutorial's [Troubleshooting](../../README.md#troubleshooting).
+
+## Files
+
+| Path | Content |
+|---|---|
+| [scripts/env.example](scripts/env.example), [scripts/lib.sh](scripts/lib.sh) | the parameters; shared helpers and derived names |
+| [scripts/install-tools.sh](scripts/install-tools.sh) | eksctl, kubectl, helm with checksum checks |
+| [iam/](iam/) | `create-iam.sh` and the trust and permission policies |
+| [cluster/cluster.yaml.tpl](cluster/cluster.yaml.tpl) | eksctl: control plane, add-ons, CPU node group |
+| [nodegroup/](nodegroup/) | trn2 launch template data, user data (NodeConfig + host settings), node group; GPU example (untested) |
+| [scripts/01-05](scripts/) | the steps: cluster, launch template, trn2 node group, controllers, workloads |
+| [scripts/check-trn2-node.sh](scripts/check-trn2-node.sh), [label-pd-node.sh](scripts/label-pd-node.sh), [attach-trn2-eip.sh](scripts/attach-trn2-eip.sh), [teardown.sh](scripts/teardown.sh) | node check, role label, Elastic IPs (validation only), teardown |
+| [image/](image/README.md) | Dockerfile, `setup_image.sh`, `build_push.sh`, `smoke_baremetal.sh` |
+| [manifests/](manifests/) | ResourceClaimTemplate, PD servers, balancer, Ingress, the pod scripts |
+| [validate/](validate/README.md) | the validation and security checks |
+
+## References
+
+- Neuron: [Amazon EKS](https://awsdocs-neuron.readthedocs-hosted.com/en/latest/deploy/eks/index.html),
+  [DRA](https://awsdocs-neuron.readthedocs-hosted.com/en/latest/deploy/eks/dra.html),
+  [Helm chart](https://awsdocs-neuron.readthedocs-hosted.com/en/latest/deploy/eks/helm-chart.html),
+  [EKS prerequisites](https://awsdocs-neuron.readthedocs-hosted.com/en/latest/deploy/eks/prerequisites.html),
+  [Deep Learning Containers](https://awsdocs-neuron.readthedocs-hosted.com/en/latest/deploy/environments/dlc-images.html)
+- Amazon EKS: [ML node groups and Capacity Blocks](https://docs.aws.amazon.com/eks/latest/userguide/ml-node-groups.html),
+  [Manage EFA devices](https://docs.aws.amazon.com/eks/latest/userguide/device-management-efa.html),
+  [Launch templates](https://docs.aws.amazon.com/eks/latest/userguide/launch-templates.html),
+  [EKS Pod Identity](https://docs.aws.amazon.com/eks/latest/userguide/pod-identities.html),
+  [Access entries](https://docs.aws.amazon.com/eks/latest/userguide/creating-access-entries.html),
+  [AWS Load Balancer Controller](https://docs.aws.amazon.com/eks/latest/userguide/lbc-helm.html),
+  [AI/ML performance best practices](https://docs.aws.amazon.com/eks/latest/best-practices/aiml-performance.html)
+- Elastic Load Balancing: [ALB attributes and idle timeout](https://docs.aws.amazon.com/elasticloadbalancing/latest/application/edit-load-balancer-attributes.html)

@@ -1,0 +1,87 @@
+{
+ "about": "First tokens of the 16 text gate prompts on the final layer-1 PD pair with images on (greedy, /generate input_ids, max_new_tokens 1), and the sha256 of each prompt's token-id file (<name>.npy, int64). The prompts are in gate order.",
+ "order": [
+  "agx20k",
+  "aime24",
+  "aime28",
+  "aime29",
+  "code",
+  "fr",
+  "long20k",
+  "p127",
+  "p128",
+  "p129",
+  "p18",
+  "p64",
+  "p7",
+  "qa",
+  "r1501",
+  "r301"
+ ],
+ "prompts": {
+  "agx20k": {
+   "first_token": 19,
+   "ids_sha256": "606b5e77fc7d417d2ad6e09797c91527c99b1e058808212ac6d44619f33305c0"
+  },
+  "aime24": {
+   "first_token": 103633,
+   "ids_sha256": "5b7b2b79c4101d71e28395ae7f2f30e09a7ae7689c9def2938f2ae72ab5c5e93"
+  },
+  "aime28": {
+   "first_token": 103633,
+   "ids_sha256": "2804f55a4e9d3f9f6bf31d5944c9ab04bef5a4371512b422fe574def6176e7b9"
+  },
+  "aime29": {
+   "first_token": 103633,
+   "ids_sha256": "767b38b2ef22b6b4419933a8cfe74b3a7527492df3219a3784a9bcf42a0061c6"
+  },
+  "code": {
+   "first_token": 5,
+   "ids_sha256": "b55f12386ed6e11d5e3a2b1cda6a210a5f359e9639cbc50e03a23e741a921d8f"
+  },
+  "fr": {
+   "first_token": 1124,
+   "ids_sha256": "1409bde51127c3395f2e460e3bd124813897e15187a896c63f42dbc325cd555a"
+  },
+  "long20k": {
+   "first_token": 34985,
+   "ids_sha256": "679f5d37ae928417964b8687f1498100fea422a4f04cb89ed5c360e6628dfc31"
+  },
+  "p127": {
+   "first_token": 270,
+   "ids_sha256": "602d0e00ae24ea51a4482f893f8e461dc7b259f49f64f1021bc88de247d77e75"
+  },
+  "p128": {
+   "first_token": 372,
+   "ids_sha256": "7c6f003b319037ca317067a8db05eb0cb641ca06a882fca5fc54daa21d90773b"
+  },
+  "p129": {
+   "first_token": 18,
+   "ids_sha256": "c65db3fcb36528c4dd903aa0bb6d5efc7189744f0be11a0d6892e95a157824d6"
+  },
+  "p18": {
+   "first_token": 8590,
+   "ids_sha256": "9efe8a77ee1926054dde29f9fcf1e9b2f575d4798f4e0d8cdd3d7a7d505d29b0"
+  },
+  "p64": {
+   "first_token": 30941,
+   "ids_sha256": "def82f9562e20f29150121bea67649cbcabe1c9a7d6301eb6375b3681f8f52fc"
+  },
+  "p7": {
+   "first_token": 721,
+   "ids_sha256": "248833a5413e90e7a0079543b34904d7ef67334d0d13aa7a6854133723680ce6"
+  },
+  "qa": {
+   "first_token": 671,
+   "ids_sha256": "6f4011ff11088e41d4e71d83e5bd2a037f227feba115004335088ba6fdac15b8"
+  },
+  "r1501": {
+   "first_token": 5949,
+   "ids_sha256": "960d0ca85f3414b3470427c4003de22f7c4e274711e9d9005f68f3dca56bf7de"
+  },
+  "r301": {
+   "first_token": 10253,
+   "ids_sha256": "82b71c82097366a41219ca2e5d416e7c86efbe05d36e2b0d2e0ecfc203e19c19"
+  }
+ }
+}
