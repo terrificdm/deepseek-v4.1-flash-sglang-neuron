@@ -134,10 +134,12 @@ and `/generate` ignores `image_data`.
 ## Verification
 
 The patches were tested on two trn2.48xlarge with the same software as layer 0 (Neuron SDK 2.34.0, SGLang `43881a7`,
-1214 weights), all runs on one and the same tested code. Three sets of acceptance items were registered before the
-device runs and judged by a script: image input (47 items), the two APIs (39 items) and the changes for every
-request (23 items). Not all of them were met; the items not met are listed in
-[results/README.md, section 9](../../results/README.md#9-layer-1). Summary:
+1214 weights). The runs the items were judged on used one and the same tested code; two numbers come from runs on
+earlier code and are marked as such ([results/README.md, section 9](../../results/README.md#9-layer-1)). Three sets
+of acceptance items were registered before the device runs (a revision was registered again before the measurements
+it affects) and judged by a script: image input (47 items), the two APIs (39 items) and the changes for every
+request (23 items). Not all of them were met; the items not met, and what was relaxed after a measurement, are
+listed in [results/README.md, section 9](../../results/README.md#9-layer-1). Summary:
 
 - **Text path unchanged**: 16 text prompts bitwise identical to layer 0 on one node, twice; with images off the
   prefill and decode compile the same programs as layer 0 (69 and 18 on empty caches); text first tokens and prompt
@@ -188,8 +190,8 @@ Image requests (one new image + a short question, through the balancer):
 | TPOT p50 at concurrency 16, image / text (ms) | 15.1 / 12.4 | 15.1 / 12.2 | 15.6 / 12.3 |
 | TTFT p90 at concurrency 16, image / text (s) | 3.27 / 2.80 | 2.95 / 2.71 | 2.65 / 2.53 |
 
-- Computed one at a time in the first-token step (measured before the pairing), image requests reached 0.67-0.70 of
-  text at concurrency 16 and their TTFT p90 was 1.1-1.4 s above text; paired, 0.82-0.89 and 0.12-0.47 s.
+- Computed one at a time in the first-token step (measured on a build without the pairing), image requests reached
+  0.67-0.70 of text at concurrency 16 and their TTFT p90 was 1.1-1.4 s above text; paired, 0.82-0.89 and 0.12-0.47 s.
 - The same image asked again (encoder-cache hit): TTFT 0.525 s; an 11th turn with 10 images in its history: 1.11 s.
 - The two APIs at concurrency 1 (20 requests each, against chat in the same run): TTFT median 0.295 s (messages),
   0.294 s (responses), 0.294 s (chat); decode speed median 64.5, 64.3, 64.2 tok/s.
@@ -239,10 +241,18 @@ Image requests (one new image + a short question, through the balancer):
   removed from comments and docstrings, and the default results directory of one test tool (`vlcommon.py`) was
   changed to the current directory. The product code behaves the same as the tested version: each Python file has
   the same syntax tree as the tested file once docstrings are removed (in `vlcommon.py` apart from that default),
-  every file has the same number of lines, and the shell scripts differ only in comment lines. A few references to
-  sections of our design notes, which are not part of this repository, are left where removing them would change
-  more than a comment line: two start-up error messages in `launch.py` (`DESIGN 4.1`, `DESIGN 4.5`), two trailing
-  comments in `fresh_pd.sh` and the `note` field of `perf_seeds.json`.
+  every file has the same number of lines, and the shell scripts differ only in comment lines. Internal references
+  are left where removing them would change more than a comment line or a docstring:
+  - numbers of sections of our design notes and of our acceptance items, which are not part of this repository:
+    two start-up error messages in `launch.py` (`DESIGN 4.1`, `DESIGN 4.5`), two trailing comments in `fresh_pd.sh`
+    (`(DESIGN 9)`, `(C-2)`) and the `note` field of `perf_seeds.json` (`DESIGN 13.1`);
+  - the measurement scripts of patch 0006 write their results as records of our acceptance items: `vl_perf.py`
+    names the items in its code (`write_part("R-2", ...)`, `write_part("R-3", ...)`, `write_part("R-4", ...)`,
+    `item_dir("R-2")`, `item_dir("R-3")`), and `vlcommon.py` (`write_part`, `item_dir`) keeps the directory of our
+    test setup, `/mnt/nvme/dsv41_vision`: results go to its `results` when it exists, else to `DSV41_CTL_RESULTS` or
+    to `results/P2` under `WORK` (the current directory by default), and `DSV41_VRESULTS` overrides all of them;
+    test images are read from its `testdata` unless `DSV41_TESTDATA` is set. The start-up checks of `fresh_pd.sh`
+    use neither directory.
 - The ViT residual stream is fp32 (the attention and MLP outputs are added in fp32; the image embedding written to the
   encoder cache is bf16). The official reference keeps the residual in bf16. With fp32 the ViT output is closer to an
   fp32 computation than the reference's own bf16 path.
@@ -253,5 +263,3 @@ Image requests (one new image + a short question, through the balancer):
   problem.
 - The hooks pin the SGLang functions they wrap (`43881a7`) by the md5 of their source; another SGLang build refuses to
   start instead of running unchecked code.
-- The helper scripts of patch 0006 carry paths of our test setup (the results directory on a node) that the start-up
-  checks do not use.

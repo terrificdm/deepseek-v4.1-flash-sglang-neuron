@@ -202,22 +202,36 @@ stay with us; they contain host-specific details.
 ## 9. Layer 1
 
 Layer 1 ([patches/layer1](../patches/layer1/README.md)) on the same two nodes and software as sections 1-2, plugin
-tree `6b4bf48c` (= `6b157ec` + the six patches). All runs used one and the same tested code, which differs from this
-tree only in comments, docstrings and one test-tool default. Measured 2026-12-30 to 2026-12-31 (UTC) against three
-sets of acceptance items that we registered before the first device run and judged with a script:
+tree `6b4bf48c` (= `6b157ec` + the six patches). The runs that the items below were judged on used one and the same
+tested code, which differs from this tree in comments, docstrings and one test-tool default only. Two numbers come
+from runs on earlier code, and the text says so where they appear: the count of non-finite logits covers every device
+run, and the image throughput without the pairing was measured on a build without it. Measured 2026-12-30 to
+2026-12-31 (UTC) against three sets of acceptance items that we registered before the device runs and judged with a
+script; where a set was revised later, the revision was registered again before the measurements it affects:
 
-| Set | Items | Met | Not met | Judged at publication |
-|---|---:|---:|---:|---:|
-| Image input | 47 | 43 | 4 | 0 |
-| Messages and Responses | 39 | 35 | 2 | 2 |
-| Changes for every request | 23 | 14 | 2 | 7 |
+| Set | Items | Met | Not met |
+|---|---:|---:|---:|
+| Image input | 47 | 43 | 4 |
+| Messages and Responses | 39 | 37 | 2 |
+| Changes for every request | 23 | 18 | 5 |
 
-The items judged at publication check this repository's text, the patches against the tested code, and our records
-of the runs and backups. Two of the 7 of the last set follow from items of the other sets that were not met, so they
-are not met either: **not all items are met**. The items not met are listed at the end of this section. No threshold,
-baseline or counting rule was changed after a measurement. Two conditions for starting the image set's runs were
-relaxed after a measurement (no non-finite logits in the runs before it; the prefill memory of the soak run), so the
-runs went ahead; neither changed a judgement.
+Some items of the last set check this repository's text, the patches against the tested code, and our records of the
+runs and backups; two of them (the re-run of the other two sets, and AgentX) follow from items of those sets that were
+not met. **Not all items are met.** The items not met are listed at the end of this section.
+
+No threshold or baseline was changed after a measurement. Three things were relaxed after a measurement:
+
+- Two conditions for starting the image set's runs (no non-finite logits in the runs before it; the prefill memory
+  of the soak run) no longer held, and the runs went ahead. Neither changed a judgement.
+- The tool that compares the published patches with the tested code counted one line as a code change: a trailing
+  comment with an internal reference number was removed from a line inside an open `{`, and the tool tokenized that
+  line on its own, which fails for such a line. We corrected the tool after seeing this output; with the correction
+  the check passed. The correction was reviewed; on the same inputs only that line changed class, and the file's
+  syntax tree equals the tested one.
+
+One rule was relaxed before its first measurement: the console scripts that pip installs into the openai 2.8.0
+directory are compared from line 2 on, and line 1 (the interpreter path pip writes) is checked against the expected
+value.
 
 **Text path**
 
@@ -262,7 +276,8 @@ text controls have the same prompt token count)
 | same: TTFT p90 image / text (s) | 3.27 / 2.80 | 2.95 / 2.71 | 2.65 / 2.53 |
 
 - Image requests are computed two per first-token call, as text requests are. Computed one per call (measured on
-  the same requests before the pairing), they reached 0.67 / 0.70 / 0.70 of text and TTFT p90 +1.40 / +1.16 / +1.12 s.
+  the same requests with a build without the pairing), they reached 0.67 / 0.70 / 0.70 of text and TTFT p90
+  +1.40 / +1.16 / +1.12 s.
 - Draft acceptance length (the pairing changes only the prefill): 2.53-2.55 with images, 2.94-3.18 for the text
   controls. The draft layers get the same input at image positions as in the official reference and in SGLang on GPUs.
 - Same image again: TTFT 0.525 s. An 11th turn with 10 images in the history: 1.11 s.
@@ -298,7 +313,7 @@ comparable to a published score.
 |---|---|
 | Injected NaN/inf logits, non-streamed and streamed, single and paired | the request fails with 500 (a pair: both), other requests unaffected, no restart, its engine state released, the case saved; a streamed request ends with an error in 0.27-0.42 s, the failure sent to 64 of 64 decode endpoints |
 | Two-hour soak, image and text requests | 7,304 s, 14,777 image and 17,173 text requests, 0 non-200 answers, 0 restarts, 0 non-finite logits |
-| Non-finite logits without injection, all device runs | 1 case in 66 runs (see "Not met") |
+| Non-finite logits without injection, all device runs (including runs on earlier code) | 1 case in 66 runs, in a run on earlier code (see "Not met") |
 | Error answers of malformed requests, unit test and through the balancer | no server path, source location, internal address or routing-field value |
 | Non-inline images in chat, messages and responses (`file://`, `ftp://`, a path) | refused before the renderer with one message, 400 as before |
 | Usual SDK calls (openai SDK 3.76.1, anthropic SDK 2.25.0; 8 uses, streamed and not) | no error, no lost field |
@@ -327,3 +342,6 @@ comparable to a published score.
 | Messages and Responses | Mixed traffic over the three entries | 0 HTTP errors; strict SDK validation (`model_validate`) failed on 484 of 983 chat and 67 of 971 messages answers | 0 protocol errors |
 | Changes for every request | No non-finite logits in any device run | 1 case: a text request in a one-hour AgentX run with images off failed alone and the server kept serving; the run was on the code before the failure notice to the decode was added, so this streamed request waited 1,944.6 s for its decode; 8 replays stayed finite | 0 cases |
 | Changes for every request | AgentX c16 in the default configuration | every metric within its bound; 3 client errors | 0 errors |
+| Changes for every request | AgentX without regression, from the two other sets | the Messages and Responses item met; the image set's item not met (the row "AgentX c16 with images on" above: every metric within its bound, 1 client error in its point and 1 in the layer-0 point it is compared with) | the AgentX items of both sets met |
+| Changes for every request | The image set and the Messages and Responses set, re-run in full on the tested code | every run complete, isolated and on the reviewed code; neither set is met as a whole (the rows above) | both sets met as a whole |
+| Changes for every request | Content of this repository | the registered scan rule for public IPv4 addresses matches two lines of patch 0002 (new code in `nonfinite.py`, and unchanged context of `prefill_host_cp.py`), in the tree and in the history. Both lines compare with the fake bootstrap address that SGLang gives warm-up requests (the constant `FAKE_BOOTSTRAP_HOST` in `sglang/srt/disaggregation/utils.py`), not an address of ours. Every other content check met | 0 matches |

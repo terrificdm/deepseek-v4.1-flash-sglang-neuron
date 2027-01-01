@@ -15,9 +15,10 @@ repository.
   - for every request: a NaN/inf check before first-token sampling (the request fails, the server keeps serving, the
     case is saved); validation errors without server paths or routing fields; with images on, only data-URL images
     in front of the chat renderer.
-- The published patches only drop internal paths and reference numbers from comments and docstrings and set one test
-  tool's default path to a neutral value; the product code behaves the same as the tested version.
-  公开版本只去掉了注释里的内部路径和编号，并把一个测试工具的默认路径改为中性值，产品代码与测过的版本行为等价。
+- The published patches differ from the tested code only in that internal paths and reference numbers were dropped
+  from comments and docstrings and one test tool's default path was set to a neutral value; the product code behaves
+  the same as the tested version. The internal references that remain are listed in the patch README
+  ([Notes on the code](patches/layer1/README.md#notes-on-the-code)).
 - `scripts/apply_patches.sh layer1 [--code-only] | --revert | --status`: puts the plugin checkout on a layer, checks
   the resulting tree and runs `scripts/set_api.sh on`.
 - `scripts/set_api.sh on|off`: openai 2.8.0 in a directory of its own (the wheel's sha256 pinned in
