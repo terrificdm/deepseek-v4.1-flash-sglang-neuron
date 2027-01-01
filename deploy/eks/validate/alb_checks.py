@@ -483,10 +483,23 @@ def trace_lines(logdir):
     return out
 
 
-def decode_posts(a, since):
-    """[(t, source ip)] of the decode's 'POST /v1/chat/completions' access lines since epoch time `since`."""
-    out = sh(["kubectl", "-n", a.namespace, "logs", decode_pod(a), "--timestamps", "--since-time", iso(since)]
-             + (["-c", a.decode_container] if a.decode_container else [])).stdout
+def follow_decode(a, logdir):
+    """Follows the decode's log into <logdir>/decode.log for the whole check: `kubectl logs` without -f reads only the
+    current file, and the kubelet rotates a busy decode log (10 MiB) within minutes."""
+    f = open(os.path.join(logdir, "decode.log"), "w")
+    return subprocess.Popen(["kubectl", "-n", a.namespace, "logs", "-f", "--timestamps", "--since=30s", decode_pod(a)]
+                            + (["-c", a.decode_container] if a.decode_container else []), stdout=f, stderr=subprocess.STDOUT)
+
+
+def decode_posts(a, since, logdir=None):
+    """[(t, source ip)] of the decode's 'POST /v1/chat/completions' access lines since epoch time `since` (from the
+    followed log in <logdir>/decode.log when there is one)."""
+    path = os.path.join(logdir, "decode.log") if logdir else None
+    if path and os.path.exists(path):
+        out = open(path, errors="replace").read()
+    else:
+        out = sh(["kubectl", "-n", a.namespace, "logs", decode_pod(a), "--timestamps", "--since-time", iso(since)]
+                 + (["-c", a.decode_container] if a.decode_container else [])).stdout
     res = []
     for line in out.splitlines():
         m = re.search(r'INFO:\s+([0-9a-fA-F.:]+):\d+ - "POST /v1/chat/completions', line)
@@ -511,7 +524,7 @@ def judge_streams(a, s, w, logdir, th, es, targets, t_action):
     """Attributes each long stream to a balancer pod and checks the D-REV-68 span condition for the target pods.
     Returns (record, error or None, condition met)."""
     traces = trace_lines(logdir)
-    posts = decode_posts(a, s["t_long_start"] - 5)
+    posts = [x for x in decode_posts(a, s["t_long_start"] - 5, logdir) if x[0] >= s["t_long_start"] - 5]
     ip = {n: w.pods.get(n, {}).get("ip") for n in w.pods if not n.startswith("_")}
     evs = pod_events(a, targets)
     anchors = {}
@@ -591,6 +604,7 @@ def run_with_watchers(a, name, targets_fn, action):
     logdir = os.path.join(a.out, f"{name}-logs")
     w = PodWatch(a, logdir)
     w.start()
+    dec = follow_decode(a, logdir)
     th = Poller(target_health_fn(a, target_group_arns(a)))
     es = Poller(endpointslice_fn(a))
     th.start()
@@ -609,7 +623,7 @@ def run_with_watchers(a, name, targets_fn, action):
     th.halt.set()
     es.halt.set()
     w.stop()
-    for p in probes:
+    for p in probes + [dec]:
         if p.poll() is None:
             p.terminate()
     s = tr.summary()
