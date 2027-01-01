@@ -540,14 +540,19 @@ def judge_streams(a, s, w, logdir, th, es, targets, t_action):
                       "watch_first_saw_deletion": e.get("deletion_seen"), "action": t_action, "events": evs[n]}
         anchors[n]["gate"] = (None if pr["first_refused"] is None or drain_start is None
                               else max(pr["first_refused"], drain_start))
-    streams = []
+    streams, used = [], set()
     for x in s["long"]:
         tr = traces.get(x["id"], [])
         pod, line = (tr[0] if len(tr) == 1 else (None, None))
         backend = None
         if line and ip.get(pod) and line.get("d_headers_ms") is not None:
+            # the closest decode line from the pod's IP within 2 s, each decode line used for one stream only
             t_d = line["recv_ns"] / 1e9 + line["d_headers_ms"] / 1e3
-            backend = next((t for t, src in posts if src == ip[pod] and abs(t - t_d) <= 2), None)
+            c = sorted((abs(t - t_d), k) for k, (t, src) in enumerate(posts)
+                       if src == ip[pod] and abs(t - t_d) <= 2 and k not in used)
+            if c:
+                used.add(c[0][1])
+                backend = posts[c[0][1]][0]
         gate = anchors.get(pod, {}).get("gate") if pod in targets else None
         streams.append({"i": x["i"], "id": x["id"], "trace_lines": len(tr), "pod": pod,
                         "trace_status": line and line.get("status"), "backend_line_from_pod_ip": backend,
