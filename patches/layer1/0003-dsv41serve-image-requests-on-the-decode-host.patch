@@ -1,0 +1,90 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: terrificdm <62762145+terrificdm@users.noreply.github.com>
+Date: Fri, 1 Jan 2027 04:00:00 +0000
+Subject: [PATCH 3/6] dsv41serve: image requests on the decode host
+
+With DSV41_VL=1 the decode keeps prompt ids as int64 (image positions hold
+identity values), maps them to the pad id for its own embedding lookup, and
+checks the image hand-off of each request.
+---
+ .../models/dsv41/dsv41serve/worker.py         | 31 ++++++++++++++++---
+ 1 file changed, 27 insertions(+), 4 deletions(-)
+
+diff --git a/sglang_neuron/models/dsv41/dsv41serve/worker.py b/sglang_neuron/models/dsv41/dsv41serve/worker.py
+index 83ea28d..842045e 100644
+--- a/sglang_neuron/models/dsv41/dsv41serve/worker.py
++++ b/sglang_neuron/models/dsv41/dsv41serve/worker.py
+@@ -76,6 +76,10 @@ QUEUE_CAP = int(os.environ.get("DSV41_QUEUE_CAP", "96"))  # tokens a slot may ru
+ DSTAGE = os.environ.get("DSV41_DSTAGE", "/dev/shm/dsv41_dstage")
+ DEVICE_PUSH = os.environ.get("DSV41_XFER_DEVICE", "1") == "1"  # PD hand-off pushed into the GK caches (xfer_device)
+ STAGE_WAIT = float(os.environ.get("DSV41_STAGE_WAIT", "0"))  # debugging only: s a landed request may wait for its record
++# dsv41vl: DSV41_VL=1 keeps the prompt ids as int64 (image positions hold 62-bit identity sentinels after
++# pad_input_ids) and gives the GK the ids with every id >= vocab (only sentinels) mapped to PAD_ID; 0: int32 as 6b157ec
++_VL_ON = os.environ.get("DSV41_VL", "0") == "1"
++_IDS_DT = np.int64 if _VL_ON else np.int32
+ CTX_RESERVE = 256  # context positions the server leaves the slots (serve.sh: --context-length = DSV41_CTX - 256)
+ 
+ 
+@@ -276,7 +280,7 @@ class Engine:
+         self.queue.pop(slot, None)
+         seq = self.seq.pop(slot, None)
+         if seq is not None:  # an idle slot writes nothing: its caches keep these rows for the session's next turn
+-            self.retained[slot] = np.asarray(seq[:self.core.slots[slot].pos], dtype=np.int32)
++            self.retained[slot] = np.asarray(seq[:self.core.slots[slot].pos], dtype=_IDS_DT)
+         self.clock += 1
+         self.last_used[slot] = self.clock
+         self.core.release(slot)
+@@ -510,7 +514,7 @@ class Engine:
+         # flight to that slot (dk18: 206, dk27: 21 drops on rank 0 under AIME x8 at 16 slots)
+         self.sweep()
+         self._expire_reserved()
+-        ids = np.asarray(req.origin_input_ids, dtype=np.int32)
++        ids = np.asarray(req.origin_input_ids, dtype=_IDS_DT)
+         taken = {sl for sl, _ in self.reserved.values()}
+         free = [sl for sl in range(self.nslots) if sl not in self.reqs and sl not in taken and sl not in self.quarantine]
+         if not free and self.reserved:
+@@ -623,10 +627,14 @@ class Engine:
+             if a < 0 or a != b:
+                 logger.error("DSv41 GK (rank %d): no staged hand-off for %s (room %s; records %d..%d after %.1fs)",
+                              self.rank, req.rid, req.bootstrap_room, a, b, wait)
++                if _VL_ON and self.rank == 0 and getattr(getattr(req, "multimodal_inputs", None), "mm_items", None):
++                    # an image request: the decode P and image count (see the VL_HANDOFF_MISSING lines)
++                    logger.error("VL_HANDOFF_MISSING %s P %d images %d", req.rid, len(req.origin_input_ids),
++                                 len(req.multimodal_inputs.mm_items))
+                 finish_failed(req, "the prefill hand-off did not arrive", 503, "ServiceUnavailableError")
+                 continue
+             st = self.dstage
+-            ids = np.asarray(req.origin_input_ids, dtype=np.int32)
++            ids = np.asarray(req.origin_input_ids, dtype=_IDS_DT)
+             P = int(ids.size)
+             m = st.view(a, "meta")
+             R = int(m[META["ROWS_FROM"]])
+@@ -678,8 +686,13 @@ class Engine:
+             else:
+                 handoff = st.handoff(a, P, R)
+             handoff["first_token"] = first
++            if _VL_ON and self.rank == 0 and getattr(getattr(req, "multimodal_inputs", None), "mm_items", None):
++                from dsv41vl import event  # the prefill writes the same line for the same rid
++                import hashlib
++                event("VL_IDS", req.rid, hashlib.sha256(np.ascontiguousarray(ids.astype("<i8")).tobytes()).hexdigest())
+             try:
+-                self.core.admit(slot, ids.tolist(), handoff, rows_from=R, **self._sampling(req))
++                self.core.admit(slot, ids.tolist() if not _VL_ON else _gk_ids(ids), handoff, rows_from=R,
++                                **self._sampling(req))
+             except ValueError as e:  # the hand-off's KV format != this decode's DSV41_XFER_FP8 (every rank: same meta)
+                 if "kv_fmt" not in str(e):
+                     raise
+@@ -900,3 +913,13 @@ def worker_class() -> type:
+     if _WORKER is None:
+         _WORKER = _worker_class()
+     return _WORKER
++
++
++def _gk_ids(ids) -> list:
++    """dsv41vl: the GK's prompt ids: every id >= vocab_size (only image sentinels are) -> PAD_ID, so the
++    Engram tail window and the host hasher see the pad at image positions (the reference's DEAD cut). Text: identity."""
++    from dsv41vl import PAD_ID, vocab_size
++
++    a = np.asarray(ids, dtype=np.int64)
++    return np.where(a >= vocab_size(), PAD_ID, a).tolist()
++

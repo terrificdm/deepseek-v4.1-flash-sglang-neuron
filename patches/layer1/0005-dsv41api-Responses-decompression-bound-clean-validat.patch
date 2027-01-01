@@ -1,0 +1,340 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: terrificdm <62762145+terrificdm@users.noreply.github.com>
+Date: Fri, 1 Jan 2027 04:00:00 +0000
+Subject: [PATCH 5/6] dsv41api: Responses decompression bound, clean validation
+ errors, plugin hooks
+
+- responses_guard.py (DSV41_API_RESPONSES_GUARD=1): SGLang decompresses a
+  Responses request's reasoning.encrypted_content without a size bound; the
+  hook stops at 16 MiB per request and refuses the request with a 400.
+- error_scrub.py (every DeepSeek-V4.1 launch): request-validation errors
+  lose the server's source locations, and the values of the PD routing
+  fields the balancer adds are replaced by <redacted>.
+- general_plugin.py registers the image hooks (DSV41_VL=1), the Responses
+  bound and the error cleanup; a hook whose pinned SGLang source does not
+  match refuses the launch.
+---
+ sglang_neuron/general_plugin.py               |  19 +++
+ .../models/dsv41/dsv41api/__init__.py         |   7 +
+ .../models/dsv41/dsv41api/error_scrub.py      | 152 ++++++++++++++++++
+ .../models/dsv41/dsv41api/responses_guard.py  | 108 +++++++++++++
+ 4 files changed, 286 insertions(+)
+ create mode 100644 sglang_neuron/models/dsv41/dsv41api/__init__.py
+ create mode 100644 sglang_neuron/models/dsv41/dsv41api/error_scrub.py
+ create mode 100644 sglang_neuron/models/dsv41/dsv41api/responses_guard.py
+
+diff --git a/sglang_neuron/general_plugin.py b/sglang_neuron/general_plugin.py
+index f809126..c4fea68 100644
+--- a/sglang_neuron/general_plugin.py
++++ b/sglang_neuron/general_plugin.py
+@@ -317,6 +317,25 @@ def _register_launch_hooks() -> None:
+     # the launching process checks its arguments against the backend choices
+     _register_attention_backend()
+     _register_megakernel_launch_seams()
++    if os.environ.get("DSV41_VL", "0") == "1":  # DeepSeek-V4.1 images (models/dsv41/dsv41vl/admit.py)
++        from dsv41vl import admit as _dsv41_vl_admit
++
++        _dsv41_vl_admit.register(HookRegistry, HookType)
++    # DeepSeek-V4.1's /v1/responses: a per-request bound on reasoning.encrypted_content's decompression
++    # (models/dsv41/dsv41api/responses_guard.py); its pin mismatch refuses the launch (check_launch)
++    if os.environ.get("DSV41_API_RESPONSES_GUARD", "0") == "1":
++        from dsv41api import responses_guard as _dsv41_responses_guard
++
++        _dsv41_responses_guard.register(HookRegistry, HookType)
++    # DeepSeek-V4.1's request-validation errors without the server's source locations, whatever the image and API
++    # switches (models/dsv41/dsv41api/error_scrub.py); its pin mismatch refuses the launch (check_launch). The DSv4.1
++    # model packages are on the path exactly when a DSv4.1 node serves (tools/dsv41/pd/node_env.sh)
++    import importlib.util
++
++    if importlib.util.find_spec("dsv41api") is not None:
++        from dsv41api import error_scrub as _dsv41_error_scrub
++
++        _dsv41_error_scrub.register()
+ 
+ 
+ def register() -> None:
+diff --git a/sglang_neuron/models/dsv41/dsv41api/__init__.py b/sglang_neuron/models/dsv41/dsv41api/__init__.py
+new file mode 100644
+index 0000000..f82829a
+--- /dev/null
++++ b/sglang_neuron/models/dsv41/dsv41api/__init__.py
+@@ -0,0 +1,7 @@
++# SPDX-License-Identifier: Apache-2.0
++"""dsv41api: the nodes' side of DeepSeek-V4.1-Flash-1214's Anthropic /v1/messages and OpenAI /v1/responses on the PD
++deployment (the balancer's side is sglang_neuron/disaggregation/protocols.py).
++
++responses_guard.py: a per-request bound on the zlib decompression of Responses reasoning.encrypted_content,
++registered by general_plugin under DSV41_API_RESPONSES_GUARD=1.
++"""
+diff --git a/sglang_neuron/models/dsv41/dsv41api/error_scrub.py b/sglang_neuron/models/dsv41/dsv41api/error_scrub.py
+new file mode 100644
+index 0000000..349c9d8
+--- /dev/null
++++ b/sglang_neuron/models/dsv41/dsv41api/error_scrub.py
+@@ -0,0 +1,152 @@
++# SPDX-License-Identifier: Apache-2.0
++"""Request-validation errors without the server's source locations or the PD routing fields' values.
++
++SGLang 43881a7's ``validation_exception_handler`` (entrypoints/http_server.py:634-691) builds the 400 answer of a
++request body that fails validation from ``str(exc)`` for every route except ``/v1/messages`` and ``/v1/systemone``;
++FastAPI's ``RequestValidationError.__str__`` names the endpoint's source file and line (``File "<path>", line <n>, in
++<function>``), so the answer of a bad ``/v1/responses``, chat, completions or ``/generate`` body carries a path of the
++server's file system. It also echoes the validated body (``'input': {...}``), and a request that came through the PD
++balancer carries the routing fields the balancer adds to each half (``Backends.fork`` in disaggregation/balancer.py):
++``bootstrap_host`` is the prefill node's address, ``bootstrap_port`` its bootstrap port, ``bootstrap_room``,
++``disagg_prefill_dp_rank`` and ``routed_dp_rank`` the room and DP ranks of the serving topology.
++
++The handler registered on the app for RequestValidationError is wrapped: the original builds the answer, then
++- the ``message`` strings of its JSON body (top-level ``message`` and ``error.message``) lose their lines that are a
++  source location or a traceback header;
++- in every string of the body, a routing field's value is replaced by ``'<redacted>'``, the field's name kept, in the
++  Python-repr (``'bootstrap_host': '...'``), JSON (``"bootstrap_host": "..."``) and backslash-escaped forms
++  (``\\"bootstrap_host\\": \\"...\\"``, up to five levels); a routing field that is a key of a JSON object of
++  the body gets the value ``"<redacted>"``. A quoted value longer than 256 characters, or one that does not close on
++  its line, is left as it is (the balancer's values are short), and so is a field name whose quote follows a
++  backslash of another level.
++Status, headers and the body's structure stay, and an answer with neither is returned as it is (the same bytes).
++
++The handler is pinned by the md5 of its source (source_guard). A mismatch, an app whose handler is not that function,
++or a handler that does not resolve raises from ``register``: general_plugin.register_launch_hooks records it and
++check_launch refuses the launch with it.
++"""
++from __future__ import annotations
++
++import json
++import re
++
++_HS = "sglang.srt.entrypoints.http_server"
++# SGLang 43881a7's source of the handler (source_guard.source_md5)
++TARGETS_MD5 = {(_HS, "validation_exception_handler"): "90069a168156faecd127048af54550ae"}
++# a source location or a traceback header on a line of its own (FastAPI's endpoint context, a formatted traceback)
++LEAK_LINE = re.compile(r'^\s*File ".*", line \d+, in .*$|^\s*Traceback \(most recent call last\):\s*$')
++# the fields the PD balancer writes into each forwarded half (disaggregation/balancer.py Backends.fork): an address, a
++# port, and the room and DP ranks of the serving topology
++ROUTING_FIELDS = ("bootstrap_host", "bootstrap_port", "bootstrap_room", "disagg_prefill_dp_rank", "routed_dp_rank")
++REDACTED = "<redacted>"
++# <quote>field<quote> : value, the quote a ' or " after a run of at most 32 backslashes (repr, JSON, escaped JSON up
++# to five levels); the value a string in the same escaping (either quote character) of at most 256 characters or
++# escape pairs, or a bare token (a number, None, null, true) of at most 64 characters (a longer token is left whole).
++# The values are client-reachable (a request's own strings are echoed), so the scan is kept linear: the backslash run
++# is taken from its start only, and each character of a quoted value matches one way only (an escape pair, or one
++# character that is not a backslash), so a value that never closes fails after a bounded scan
++ROUTING_VALUE = re.compile(
++    r"(?<!\\)(?P<bs>\\{0,32})(?P<qc>['\"])(?P<k>" + "|".join(ROUTING_FIELDS) + r")(?P=bs)(?P=qc)(?P<sep>\s*:\s*)"
++    r"(?:(?P<vq>(?P=bs)['\"])(?:\\.|[^\\\n]){0,256}?(?P=vq)|[^\s,\]})\\'\"]{1,64}(?![^\s,\]})\\'\"]))")
++
++
++def scrub_text(text: str) -> str:
++    """text without its source-location and traceback-header lines (the same string when it has none)."""
++    if not isinstance(text, str) or ("File \"" not in text and "Traceback" not in text):
++        return text
++    lines = text.split("\n")
++    kept = [line for line in lines if not LEAK_LINE.match(line)]
++    return text if len(kept) == len(lines) else "\n".join(kept)
++
++
++def redact_routing(text: str) -> str:
++    """text with each routing field's value replaced by '<redacted>' (the same string when it has none)."""
++    if not isinstance(text, str) or not any(k in text for k in ROUTING_FIELDS):
++        return text
++
++    def one(m):
++        q = m.group("bs") + m.group("qc")
++        return f"{q}{m.group('k')}{q}{m.group('sep')}{q}{REDACTED}{q}"
++
++    new = ROUTING_VALUE.sub(one, text)
++    return text if new == text else new
++
++
++def redact_value(value):
++    """(value, changed): every string of a JSON value through redact_routing, a routing field's value as an object
++    key set to '<redacted>'."""
++    if isinstance(value, str):
++        new = redact_routing(value)
++        return new, new is not value
++    if isinstance(value, dict):
++        out, changed = {}, False
++        for k, v in value.items():
++            if k in ROUTING_FIELDS and v != REDACTED:
++                out[k], c = REDACTED, True
++            else:
++                out[k], c = redact_value(v)
++            changed |= c
++        return (out, True) if changed else (value, False)
++    if isinstance(value, list):
++        pairs = [redact_value(v) for v in value]
++        return ([v for v, _ in pairs], True) if any(c for _, c in pairs) else (value, False)
++    return value, False
++
++
++def scrub_content(content):
++    """(content, changed) for an error body's JSON object: its top-level ``message`` and ``error.message`` without
++    source-location lines, then every string and object of it without the routing fields' values."""
++    if not isinstance(content, dict):
++        return content, False
++    out, changed = dict(content), False
++    if isinstance(out.get("message"), str):
++        m = scrub_text(out["message"])
++        changed |= m is not out["message"]
++        out["message"] = m
++    err = out.get("error")
++    if isinstance(err, dict) and isinstance(err.get("message"), str):
++        m = scrub_text(err["message"])
++        if m is not err["message"]:
++            out["error"] = dict(err, message=m)
++            changed = True
++    out, redacted = redact_value(out)
++    return (out, True) if changed or redacted else (content, False)
++
++
++def wrap(original):
++    """The handler that answers as ``original`` and scrubs the answer's message strings."""
++    async def scrubbed_validation_exception_handler(request, exc):
++        response = await original(request, exc)
++        try:
++            content = json.loads(bytes(response.body))
++        except (AttributeError, ValueError, TypeError):
++            return response
++        new, changed = scrub_content(content)
++        if not changed:
++            return response
++        from fastapi.responses import ORJSONResponse
++        return ORJSONResponse(content=new, status_code=response.status_code)
++    scrubbed_validation_exception_handler.__wrapped__ = original
++    return scrubbed_validation_exception_handler
++
++
++def register() -> bool:
++    """Wrap the app's RequestValidationError handler (general_plugin's launch hooks, every DSv4.1 launch); True once
++    wrapped. Raises on a pin mismatch or when the app's handler is not the pinned function (the launch is refused)."""
++    import sglang.srt.entrypoints.http_server as hs  # (already imported by the plugin's http hooks)
++    from fastapi.exceptions import RequestValidationError
++
++    from sglang_neuron.sglang_patches import source_guard
++
++    source_guard.check_targets(TARGETS_MD5, __name__)
++    current = hs.app.exception_handlers.get(RequestValidationError)
++    if getattr(current, "__wrapped__", None) is hs.validation_exception_handler:
++        return True  # (registered already in this process)
++    if getattr(hs.app, "middleware_stack", None) is not None:  # built at the app's first call: too late to change
++        raise RuntimeError(f"{__name__}: the app has started; its exception handlers can no longer change")
++    if current is not hs.validation_exception_handler:
++        raise RuntimeError(f"{__name__}: the app's RequestValidationError handler is {current!r}, not "
++                           f"{_HS}.validation_exception_handler")
++    hs.app.add_exception_handler(RequestValidationError, wrap(current))
++    print("API_ERROR_SCRUB on", flush=True)
++    return True
+diff --git a/sglang_neuron/models/dsv41/dsv41api/responses_guard.py b/sglang_neuron/models/dsv41/dsv41api/responses_guard.py
+new file mode 100644
+index 0000000..47acc88
+--- /dev/null
++++ b/sglang_neuron/models/dsv41/dsv41api/responses_guard.py
+@@ -0,0 +1,108 @@
++# SPDX-License-Identifier: Apache-2.0
++"""A per-request bound on the decompression of a Responses request's ``reasoning.encrypted_content``.
++
++SGLang replays a ``store=false`` client's reasoning item from its opaque blob: when a reasoning input item's summary and
++content hold no text, ``_normalize_response_message_for_chat`` calls ``decode_reasoning_state``, which base64-decodes
++the blob and zlib-decompresses it with no bound, on the tokenizer's event loop (serving_responses.py:1628,
++responses_adapters.py:234-241). Two hooks bound it:
++
++- REPLACE ``serving_responses.decode_reasoning_state`` with ``bounded_decode_reasoning_state``: the original step by
++  step, with the decompression bounded by what is left of the request's budget. SGLang's REPLACE also rebinds the name
++  in every loaded module that holds the original (responses_adapters, harmony_utils; hook_registry._propagate_patch).
++- AROUND ``OpenAIServingResponses._construct_input_messages``, the one caller of
++  ``_normalize_response_message_for_chat``: the request's budget, ``LIMIT`` bytes, for the time of the call (a
++  synchronous call, so no other request's conversion runs inside it).
++
++Whether a blob is decompressed at all stays upstream's decision. The two differences from the original: the
++decompression stops past the budget, and a blob whose compressed data is bad (``zlib.error``, which may come only
++after the whole output, the checksum being at the end) refuses the request instead of giving None, because its output
++must count against the budget. Either refusal is a ValueError, which ``create_responses`` answers with a 400 before any
++stream event (serving_responses.py:446, 453-455). So a request decompresses at most ``LIMIT`` + 1 bytes in all.
++
++The three targets are pinned by the md5 of their source (source_guard). A mismatch, or a target the plugin's registry
++cannot resolve, raises from ``register``: general_plugin.register_launch_hooks records it and check_launch refuses the
++launch with it.
++"""
++from __future__ import annotations
++
++import base64
++import contextvars
++import os
++import zlib
++
++from sglang.srt.entrypoints.openai import responses_adapters as _adapters
++
++_SR = "sglang.srt.entrypoints.openai.serving_responses"
++# the decompressed bytes one request may replay (16 MiB): a product limit, not a bound on what a context can hold (a
++# byte-level BPE token can be longer than 16 bytes); a replay past it refuses the request
++LIMIT = int(os.environ.get("DSV41_API_MAX_REASONING_STATE_BYTES", "") or 16777216)
++# SGLang 43881a7's sources of the targets (source_guard.source_md5)
++TARGETS_MD5 = {
++    # responses_adapters.decode_reasoning_state, as serving_responses imports it (:84): the function replaced
++    (_SR, "decode_reasoning_state"): "7c63c91787d3ec2df5bf1fd8ee33ccb6",
++    # the one non-harmony caller, which decides whether a blob is decompressed
++    (_SR, "OpenAIServingResponses._normalize_response_message_for_chat"): "8a255b4761f0dca5bdf903aa941a9d37",
++    # the budget's scope
++    (_SR, "OpenAIServingResponses._construct_input_messages"): "8cf06221766e2ef8aca5e336c4ed11d6",
++}
++_PREFIX = _adapters._REASONING_STATE_PREFIX  # responses_adapters.py:219, the original's own prefix
++_budget = contextvars.ContextVar("dsv41_reasoning_budget", default=None)
++
++
++def bounded_decode_reasoning_state(blob):
++    """responses_adapters.decode_reasoning_state with the decompression bounded by what is left of the request's
++    budget; a bad compressed stream, or more output than is left, refuses the request (ValueError)."""
++    if not isinstance(blob, str) or not blob.startswith(_PREFIX):  # :235-236
++        return None
++    try:
++        raw = base64.urlsafe_b64decode(blob[len(_PREFIX):])  # :238, the original's decoder
++    except ValueError:  # :240 (binascii.Error is a ValueError)
++        return None
++    scoped = _budget.get()
++    left = LIMIT if scoped is None else scoped  # outside _construct_input_messages (the harmony path): this call only
++    decompressor = zlib.decompressobj()
++    try:
++        out = decompressor.decompress(raw, left + 1)  # max_length >= 1: 0 would mean no bound
++    except zlib.error as error:  # :240 gives None; this output (at most left + 1 bytes) must count, so refuse
++        raise ValueError("invalid reasoning.encrypted_content compression") from error
++    if len(out) > left or decompressor.unconsumed_tail:
++        raise ValueError(f"reasoning.encrypted_content decodes to more than {LIMIT} bytes") \
++            from ValueError("in one request")
++    if scoped is not None:
++        _budget.set(left - len(out))  # a truncated or non-UTF-8 output counts too: it was decompressed
++    if not decompressor.eof:  # a truncated stream: the original's zlib.decompress raises zlib.error, so None (:240)
++        return None
++    try:
++        return out.decode("utf-8")  # :239 (trailing data after the stream is ignored, as there)
++    except UnicodeDecodeError:  # :240
++        return None
++
++
++def scoped_construct_input_messages(original_fn, self, *args, **kwargs):
++    """AROUND _construct_input_messages: the request's budget for the time of the call."""
++    token = _budget.set(LIMIT)
++    try:
++        return original_fn(self, *args, **kwargs)
++    finally:
++        _budget.reset(token)
++
++
++def register(registry, hook_type) -> bool:
++    """The two hooks (general_plugin's launch hooks, under DSV41_API_RESPONSES_GUARD=1); True once registered.
++
++    An SGLang whose Responses API does not import (the venv's openai is older than 2.8.0) serves no /v1/responses
++    either (http_server.py:394-415), so the guard is skipped with one log line. A pin mismatch or a target that does
++    not resolve raises: the launch is refused (general_plugin.register_launch_hooks, check_launch)."""
++    try:
++        import sglang.srt.entrypoints.openai.serving_responses  # noqa: F401
++    except ImportError as error:
++        print(f"API_RESPONSES_GUARD skipped ({type(error).__name__}: {error})", flush=True)
++        return False
++    from sglang_neuron.sglang_patches import source_guard
++
++    source_guard.check_targets(TARGETS_MD5, __name__)
++    registry.register(f"{_SR}.decode_reasoning_state", bounded_decode_reasoning_state, hook_type.REPLACE)
++    registry.register(f"{_SR}.OpenAIServingResponses._construct_input_messages", scoped_construct_input_messages,
++                      hook_type.AROUND)
++    print(f"API_RESPONSES_GUARD on {LIMIT}", flush=True)
++    return True

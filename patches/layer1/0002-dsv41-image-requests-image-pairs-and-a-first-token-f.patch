@@ -1,0 +1,1099 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: terrificdm <62762145+terrificdm@users.noreply.github.com>
+Date: Fri, 1 Jan 2027 04:00:00 +0000
+Subject: [PATCH 2/6] dsv41: image requests, image pairs and a first-token
+ finiteness check in the prefill engine
+
+With DSV41_VL=1 the prefill engine takes each request's images, runs the
+image warm-up at start, routes image rows with bias_vl, and computes the
+first tokens of two image requests in one batched call, as it already does
+for two text requests (an image request is paired only with another image
+request). The launch checks the multimodal arguments.
+
+For every request: the first-token sampler checks the logits first. A row
+that holds NaN or inf fails that request (both members of a batched call)
+with a 5xx instead of stopping the scheduler, prints one
+DSV41_NONFINITE_LOGITS line, and keeps the prompt ids and logits of the
+case in DSV41_PF_NONFINITE_DIR ($PF_ROOT/nonfinite unless set; "off" keeps
+only the line). A streamed PD request that fails this way is also reported
+to its decode, so the client's stream ends with an error.
+
+With DSV41_VL unset or 0, and finite logits, the text path computes the
+same tokens as before.
+---
+ sglang_neuron/models/dsv41/dsv41cp/batch.py   |  74 +++-
+ sglang_neuron/models/dsv41/dsv41cp/engine.py  |  30 +-
+ sglang_neuron/models/dsv41/dsv41cp/mlp.py     |   6 +-
+ sglang_neuron/models/dsv41/dsv41pf/layer.py   |  15 +-
+ .../models/dsv41/dsv41serve/launch.py         |  30 +-
+ .../models/dsv41/dsv41serve/model.py          |   8 +
+ .../models/dsv41/dsv41serve/nonfinite.py      | 331 ++++++++++++++++++
+ .../dsv41/dsv41serve/prefill_host_cp.py       | 199 ++++++++++-
+ 8 files changed, 642 insertions(+), 51 deletions(-)
+ create mode 100644 sglang_neuron/models/dsv41/dsv41serve/nonfinite.py
+
+diff --git a/sglang_neuron/models/dsv41/dsv41cp/batch.py b/sglang_neuron/models/dsv41/dsv41cp/batch.py
+index 6d3e6de..039708e 100644
+--- a/sglang_neuron/models/dsv41/dsv41cp/batch.py
++++ b/sglang_neuron/models/dsv41/dsv41cp/batch.py
+@@ -151,8 +151,8 @@ def eligible(eng, S: int, P: int) -> bool:
+ def fallback_reason(eng, reqs):
+     """Why reqs cannot run as one batched call (None = they can): the switch off, not exactly 2 requests, a final with
+     S < tail_start(P) (n_new > ~3,500), or their pages over the context bucket."""
+-    if not ON:
+-        return "DSV41CP_BATCH_FINALS off"
++    if not ON or len({bool(r.get("mm")) for r in reqs}) > 1:  # dsv41vl: an image request pairs only with an image request
++        return "DSV41CP_BATCH_FINALS off" if not ON else "image and text finals"
+     if len(reqs) != 2:
+         return f"{len(reqs)} requests (b = 2 only)"
+     pages = 0
+@@ -230,7 +230,7 @@ def _prefill_finals(eng, reqs, sampling=None):
+     from dsv41cp.mlp import mlp_block
+     import time as _time
+     t_start = _time.time()
+-    fb = fallback_reason(eng, reqs)
++    fb = fallback_reason(eng, reqs) or _vl_pair_plan(eng, reqs)  # dsv41vl: an image pair's encoder-cache plan, or why not
+     if fb:  # not batchable: the engine runs them as two single finals itself (same results, no new program)
+         eng.log(f"batched finals: fallback to single finals ({fb})") if eng.rank == 0 else None
+         outs = []
+@@ -238,7 +238,7 @@ def _prefill_finals(eng, reqs, sampling=None):
+             ids = np.asarray(r["ids_full"], dtype=np.int64)
+             S = int(r["prefix_len"])
+             outs.append(eng.prefill_step(ids[S:], None, r["block_table"], S, True, key=r["key"], sampling=sampling,
+-                                         ids_full=ids))
++                                         ids_full=ids, **({} if r.get("mm") is None else {"mm": r["mm"]})))
+         return outs
+     b, nb = eng.base, 16384
+     assert eng.single, "batched finals need the single context bucket"
+@@ -256,7 +256,7 @@ def _prefill_finals(eng, reqs, sampling=None):
+     from dsv41cp import engine as _E
+     if _E.SMALL_FINAL:  # A1: one chunk for both members -> the smallest small bucket holding the segments (+ tails)
+         nb = small_batch_nb(segs, nb)
+-    true, virt, seg, real, Tcat, offs, vend = plan(segs, nb, cp)
++    true, virt, seg, real, Tcat, offs, vend = plan(segs, nb, cp); bvl = _vl_take(eng, reqs, nb)  # noqa: E702 dsv41vl: the image pair's plan (None: a text pair)
+     for r, _i, _S, P_, _T in R:  # DSV41CP_WINHEAD_EARLY: every final's win_head inputs before the encoder launches
+         __import__("dsv41cp.winhead", fromlist=["prep"]).prep(eng, r["key"], torch.as_tensor(np.asarray(r["block_table"]), dtype=torch.int64), P_)
+     st = __import__("dsv41cp.kv8", fromlist=["kv8"]).add_counter(encoder_inputs_multi(eng.rank, segs, nb, eng.rope, ctx_pages=cp, pieces=pc, write_from=wfs), eng)
+@@ -267,17 +267,17 @@ def _prefill_finals(eng, reqs, sampling=None):
+         from dsv41cp import enc2 as E2
+         es, base = [], 0
+         for j, (r, ids, S, P, T0) in enumerate(R):
+-            es.append((base, T0, segs[j][1], P, ids))
++            es.append((base, T0, segs[j][1], P, ids if bvl is None else bvl.dev_ids[j]))  # dsv41vl: image positions -> PAD_ID
+             base += segs[j][1]
+-        st.update(E2.host_rows(nb, eng.rank, es))
++        st.update(E2.host_rows(nb, eng.rank, es)); bvl is None or bvl.add_rows(eng, st)  # noqa: E702 dsv41vl: image rows' e2_vrow / e2_vlm / emask 0
+         st.update(E2.carry_sel(nb, eng.rank, [(T0 - b_, P) for b_, T0, _n, P, _i in es]))
+         ints = {k: v for k, v in st.items() if not isinstance(v, torch.Tensor)}
+         std = {k: dv(v) for k, v in st.items() if isinstance(v, torch.Tensor) and k not in ("seg", "pos")}
+-        h, pre, _own, carry_r2e = E2.subchunk(eng, nb, cp, pc, st, ints, std)
++        h, pre, _own, carry_r2e = E2.subchunk(eng, nb, cp, pc, st, ints, std) if bvl is None or not bvl.vl else bvl.subchunk(eng, nb, cp, pc, st, ints, std)  # noqa: E501
+         carries = None
+     else:
+         h, pre, carries, carry_r2e = _encoder_today(eng, b, nb, cp, pc, st, ints, std, R)
+-    return _finals_tail(eng, b, nb, cp, pc, R, segs, h, pre, carries, carry_r2e, sampling, t_start)
++    return _vl_done(bvl, _finals_tail(eng, b, nb, cp, pc, R, segs, h, pre, carries, carry_r2e, sampling, t_start, bvl))
+ 
+ 
+ def _encoder_today(eng, b, nb, cp, pc, st, ints, std, R):
+@@ -333,7 +333,7 @@ def _encoder_today(eng, b, nb, cp, pc, st, ints, std, R):
+     return h, pre, carries, None
+ 
+ 
+-def _finals_tail(eng, b, nb, cp, pc, R, segs, h, pre, carries, carry_r2e, sampling, t_start):
++def _finals_tail(eng, b, nb, cp, pc, R, segs, h, pre, carries, carry_r2e, sampling, t_start, bvl=None):
+     from dsv41cp import engine as _E
+     from dsv41cp import tail as T
+     from dsv41cp.mlp import mlp_block
+@@ -362,7 +362,7 @@ def _finals_tail(eng, b, nb, cp, pc, R, segs, h, pre, carries, carry_r2e, sampli
+             b._run(f"cp_tgat_{cp}_{pc}", lambda st_, c1, i1, ob, kb: T.gather_context(
+                 eng.comm, eng._kern_into(ob, kb), c1, i1, st_, cp, pc, tag="tg")[0][:1],
+                 sgt, eng.stores["cmp1"], eng.stores["idx1"], eng.cbuf["comp1"], eng.cbuf["keys1"])
+-        res = T.run_tail(W, b.Wm, eng.cfg, eng.comm, kt, eng.t, h, pre, stt, eng.cbuf["comp1"], eng.cbuf["keys1"],
++        res = (T.run_tail if bvl is None or bvl.tail[j] is None else bvl.tail[j].run_tail)(W, b.Wm, eng.cfg, eng.comm, kt, eng.t, h, pre, stt, eng.cbuf["comp1"], eng.cbuf["keys1"],  # noqa: E501 dsv41vl: the member's VL tail
+                          ctx_pages=cp, pieces=pc, ffn=mlp_block, run=_E.nb_run(b._run, nb), gathered=True)
+         carry_r2 = __import__("dsv41cp.winhead", fromlist=["run"]).run(eng, key, table, P, carry_r2e[j] if carries is None else eng._carry(carries, (s0, nb), P))  # contract v2 win_head (ENC2: picked in-graph)
+         from dsv41cp import engine as E
+@@ -387,3 +387,55 @@ def _finals_tail(eng, b, nb, cp, pc, R, segs, h, pre, carries, carry_r2e, sampli
+     for j, o in enumerate(outs):  # timing: "chunks" [("batched", 16384)], "s" = call start -> this request's logits,
+         o["timing"].update(batched=len(outs), batch_index=j, call_s=total)  # call_s = the whole engine call
+     return outs
++
++
++# ---- dsv41vl (DSV41_VL=1): batched finals of two image requests (appended: the lines above keep their numbers) ----
++def _vl_segs(eng, reqs):
++    """The members' (T0, n, P) and the chunk's bucket, as _prefill_finals computes them."""
++    from dsv41cp import btail
++    from dsv41cp import engine as _E
++    segs = []
++    for r in reqs:
++        ids = np.asarray(r["ids_full"], dtype=np.int64)
++        S, P = int(r["prefix_len"]), len(ids)
++        T0 = btail.final_start(S, P)
++        segs.append((T0, -(-P // L.GRANULE) * L.GRANULE - T0, P, np.asarray(r["block_table"])))
++    nb = small_batch_nb(segs, 16384) if _E.SMALL_FINAL else 16384
++    return segs, nb
++
++
++def _vl_pair_plan(eng, reqs):
++    """None for a text pair. An image pair: builds its dsv41vl.vlprog.BatchCallPlan (kept on the engine for
++    _vl_take) and returns None, or returns why the pair runs as two single finals: the two members' images do not
++    fit the encoder cache together (decided on the host before any program, identically on every rank)."""
++    if not any(r.get("mm") is not None for r in reqs):
++        return None
++    from dsv41vl import ENC_ROWS_ALLOC, event
++    from dsv41vl import vlprog as VLP
++    segs, nb = _vl_segs(eng, reqs)
++    members = [(r.get("mm"), np.asarray(r["ids_full"], dtype=np.int64), T0, n, P, int(r["prefix_len"]), r["key"],
++                r.get("event_rid", r["key"])) for r, (T0, n, P, _t) in zip(reqs, segs)]
++    need = VLP.pair_rows_needed(members)
++    if need > ENC_ROWS_ALLOC:
++        why = f"image pair: {need} encoder-cache rows > {ENC_ROWS_ALLOC}"
++        eng._vl_ctr["vl_pair_fallback"] = eng._vl_ctr.get("vl_pair_fallback", 0) + 1
++        if eng.rank == 0:
++            event("VL_PAIR_FALLBACK", members[0][7], members[1][7], why.replace(" ", "_"))
++        return why
++    eng._vl_bplan = VLP.BatchCallPlan(eng, members, nb)
++    return None
++
++
++def _vl_take(eng, reqs, nb):
++    """The image pair's BatchCallPlan built by _vl_pair_plan (None for a text pair)."""
++    bp = eng.__dict__.pop("_vl_bplan", None)
++    if bp is not None and bp.nb != nb:
++        raise RuntimeError(f"batched finals: the image plan's bucket {bp.nb} != the call's {nb}")
++    return bp
++
++
++def _vl_done(bvl, outs):
++    """After the batched call's tails: each member's VL_CALL_DONE line (an image pair), then the outs."""
++    if bvl is not None:
++        bvl.commit()
++    return outs
+diff --git a/sglang_neuron/models/dsv41/dsv41cp/engine.py b/sglang_neuron/models/dsv41/dsv41cp/engine.py
+index f77f1c5..4c79b1b 100644
+--- a/sglang_neuron/models/dsv41/dsv41cp/engine.py
++++ b/sglang_neuron/models/dsv41/dsv41cp/engine.py
+@@ -36,7 +36,7 @@ def _head_dev(comm, w, n, x):
+     return comm.world_gather(h.float() @ w.t(), 0)
+ 
+ 
+-ONE_BUCKET = os.environ.get("DSV41CP_ONE_BUCKET", "1") == "1"
++ONE_BUCKET = os.environ.get("DSV41CP_ONE_BUCKET", "1") == "1"; _VL_ON = os.environ.get("DSV41_VL", "0") == "1"  # noqa: E702 (dsv41vl; one line: no text-path line moves)
+ # The call-start host rows (embed, Engram hashes + the two Engram row lookups, 25-30 ms of
+ # host before the first launch) prepared AHEAD: prefetch_hint(key, ids, S, P, is_last) queues a request (the host layer
+ # calls it at arrival); the queue is worked off single-threaded inside the CURRENT call, after its last launch, while the
+@@ -116,7 +116,7 @@ class PrefillEngineCP:
+             self._init_device()
+             from dsv41cp import enc2 as _E2
+             if _E2.ON:
+-                _E2.init(self)
++                _E2.init(self); _VL_ON and __import__("dsv41vl.vlprog", fromlist=["vlprog"]).init(self)  # noqa: E702 DSV41_VL=1: ViT shards, encoder cache, bias_vl
+             if os.environ.get("DSV41CP_FENCE", "0") != "0" and self.D is not None:  # platform program-switch fence
+                 self._install_fence(os.environ.get("DSV41CP_FENCE", "0"))
+ 
+@@ -235,7 +235,7 @@ class PrefillEngineCP:
+ 
+     # ---- the step ---------------------------------------------------------------------------------------------
+     def prefill_step(self, ids_chunk, positions, block_table, prefix_len: int, is_last: bool, key=None,
+-                     sampling=None, ids_full=None):
++                     sampling=None, ids_full=None, mm=None):  # mm: dsv41vl.plan.MMPlan of a request with images (DSV41_VL=1), else None
+         t0 = time.time()
+         n = len(ids_chunk)
+         P = int(prefix_len) + n
+@@ -244,7 +244,7 @@ class PrefillEngineCP:
+         if self.stores is None:
+             raise RuntimeError("build_stores() first")
+         if not self.stub:
+-            return self._step(ids_chunk, block_table, int(prefix_len), bool(is_last), key, sampling, ids_full, t0)
++            return self._step(ids_chunk, block_table, int(prefix_len), bool(is_last), key, sampling, ids_full, t0, mm)
+         out = {"P": P, "timing": {"s": 0.0}}
+         if is_last:
+             self._inflight.pop(key, None)
+@@ -361,7 +361,7 @@ class PrefillEngineCP:
+             b *= 2
+         return b
+ 
+-    def _step(self, ids_chunk, block_table, S, is_last, key, sampling, ids_full, t_start):
++    def _step(self, ids_chunk, block_table, S, is_last, key, sampling, ids_full, t_start, mm=None):
+         import numpy as np
+ 
+         from dsv41cp import programs as PR
+@@ -385,7 +385,7 @@ class PrefillEngineCP:
+         dv = lambda x: x.to(self.dev) if isinstance(x, torch.Tensor) else x  # noqa: E731
+         sv = list(self.stores.values())
+         names = list(self.stores.keys())
+-        T_ = {"chunks": []}
++        T_ = {"chunks": []}; vlc = None if mm is None else __import__("dsv41vl.vlprog", fromlist=["vlprog"]).CallPlan(self, mm, ids, S, P, is_last, self._chunks(S, P, is_last), key)  # noqa: E702 E501 DSV41_VL: the call's image plan and its small inputs, before the first program
+         h = pre = st_last = None
+         if PR.DBG:  # (DSV41CP_DBG) only this call's sub-chunks are kept (device memory)
+             self._dbg_out = {}
+@@ -398,13 +398,13 @@ class PrefillEngineCP:
+             std = {k: dv(v) for k, v in st.items() if isinstance(v, torch.Tensor)}
+             if _enc2_on():  # ENC2: 3 NEFFs / 4 executions, embedding + Engram on device (dsv41cp/enc2.py)
+                 from dsv41cp import enc2 as E2
+-                st.update(E2.host_rows(nb, self.rank, [(0, s0, nb, P, ids)]))
++                st.update(E2.host_rows(nb, self.rank, [(0, s0, nb, P, ids if vlc is None else vlc.dev_ids)])); vlc is None or vlc.add_rows(self, st, s0, nb)  # noqa: E702 E501 (VL: device ids, image rows' e2_vrow / e2_vlm / emask 0)
+                 st.update(E2.carry_sel(nb, self.rank, [(s0, P)] if is_last else []))
+                 ints = {k: v for k, v in st.items() if not isinstance(v, torch.Tensor)}
+                 std = {k: dv(v) for k, v in st.items() if isinstance(v, torch.Tensor)}
+-                h, pre, carry_own, carry_r2e = E2.subchunk(self, nb, cp, pc, st, ints, std)
++                h, pre, carry_own, carry_r2e = E2.subchunk(self, nb, cp, pc, st, ints, std) if vlc is None or not vlc.vl_at(s0) else vlc.subchunk(self, nb, cp, pc, st, ints, std, s0)  # noqa: E501
+                 if E2.egcheck_on():
+-                    E2.egcheck(self, ids, st["pos"].numpy(), P, s0, nb)
++                    E2.egcheck(self, ids if vlc is None else vlc.dev_ids, st["pos"].numpy(), P, s0, nb) if vlc is None or not vlc.vl_at(s0) else vlc.egcheck(self, st, s0, nb, P)  # noqa: E501
+                 st_last, carry_last = (s0, nb), None
+                 T_["chunks"].append((s0, nb, round(time.time() - tc, 3)))
+                 continue
+@@ -485,7 +485,7 @@ class PrefillEngineCP:
+         out = {"P": P, "timing": T_}
+         if not is_last:
+             self._inflight[key] = {"ids": ids}
+-            th = time.time(); self._work_hints(); T_["hint_s"] = round(time.time() - th, 3)  # noqa: E702 the chunk's programs are queued: host prep of hinted requests overlaps them
++            th = time.time(); self._work_hints(); T_["hint_s"] = round(time.time() - th, 3); vlc is None or vlc.commit()  # noqa: E702 the chunk's programs are queued: host prep of hinted requests overlaps them
+             return out
+         self._inflight.pop(key, None)
+         # the decoder tail (S3) on [tail_start(P), ceil512(P)) from the last sub-chunk's streams
+@@ -509,7 +509,7 @@ class PrefillEngineCP:
+                     sgt, self.stores["cmp1"], self.stores["idx1"], self.cbuf["comp1"], self.cbuf["keys1"])
+         cmp1_in, idx1_in = (self.cbuf["comp1"], self.cbuf["keys1"]) if gathered else (self.stores["cmp1"],
+                                                                                        self.stores["idx1"])
+-        res = T.run_tail(W, b.Wm, self.cfg, self.comm, kt, self.t, h, pre,
++        res = (T.run_tail if vlc is None or not vlc.tail_vl else vlc.run_tail)(W, b.Wm, self.cfg, self.comm, kt, self.t, h, pre,  # noqa: E501 (VL: the tail's _vl group programs)
+                          stt, cmp1_in,
+                          idx1_in, ctx_pages=cpt, pieces=pct, ffn=mlp_block, run=nb_run(b._run, nb), gathered=gathered)
+         carry_r2 = __import__("dsv41cp.winhead", fromlist=["run"]).run(self, key, table, P, carry_r2e[0] if _enc2_on() else self._carry(carry_last, st_last, P))  # contract v2 win_head (ENC2: picked in-graph)
+@@ -527,14 +527,14 @@ class PrefillEngineCP:
+             logits = (lg.reshape(-1).float().cpu() if HEAD_DEV else
+                       b.head.logits(res["x_last"].reshape(-1).cpu().to(torch.bfloat16)))
+             out["logits"] = logits
+-            from dsv41pf.engine import _sample
+-            out["first_token"] = _sample(logits, sampling)
++            from dsv41pf.engine import _sample  # noqa: F401 (the sampler behind checked_sample)
++            out["first_token"] = __import__("dsv41serve.nonfinite", fromlist=["checked_sample"]).checked_sample(logits, sampling, {"rid": key, "P": P, "S": S, "n_new": P - S, "ids": ids, "mm": mm, "sampling": sampling, "mode": "single", "bucket": nb, "call_s": round(time.time() - t_start, 3)})  # noqa: E501 non-finite logits: -1 (this request fails), the line and a dump
+             self._small[key] = {"win_tail": res["win_tail"], "dspark_win": res["dspark_win"],
+                                 "carry_r2": carry_r2.to(self.dev)}
+             out["main_hidden"] = res["main_hidden"].cpu()
+         if self._fence is not None:
+             out["timing"]["fences"] = self._fence.fences
+-        out["timing"]["s"] = __import__("dsv41cp.kv8", fromlist=["kv8"]).final_check(self, out, round(time.time() - t_start, 3))
++        out["timing"]["s"] = __import__("dsv41cp.kv8", fromlist=["kv8"]).final_check(self, out, round(time.time() - t_start, 3)); vlc is None or vlc.commit()  # noqa: E702 E501
+         return out
+ 
+     def _install_fence(self, mode="1"):
+@@ -633,7 +633,7 @@ class PrefillEngineCP:
+             self.log(f"warm_serving: P={P} {out[P]} s")
+         for v in (__import__("dsv41cp.batch", fromlist=["warm"]).warm(self, out) or self.stores.values()):  # noqa: E501 DSV41CP_BATCH_FINALS: also trace / load the batched variants (dsv41cp/batch.py)
+             v.zero_()
+-        return out
++        return out if not _VL_ON else __import__("dsv41vl.vlprog", fromlist=["vlprog"]).warm_with_pairs(self, out)  # DSV41_VL=1: the VL warm-up stage, then its batched image pairs
+ 
+     def _kern_into(self, ob, kb, tb=None):
+         """kern whose tail gathers write into the given (persistent, explicitly passed) buffers."""
+diff --git a/sglang_neuron/models/dsv41/dsv41cp/mlp.py b/sglang_neuron/models/dsv41/dsv41cp/mlp.py
+index 4baa39f..12fa470 100644
+--- a/sglang_neuron/models/dsv41/dsv41cp/mlp.py
++++ b/sglang_neuron/models/dsv41/dsv41cp/mlp.py
+@@ -36,15 +36,15 @@ from dsv41pf.weights import E_LOCAL
+ STORE = _paths.store() + "/moe"
+ 
+ 
+-def mlp_block(W, L, cfg, h, pre, st, comm, kern, t, dbg=None):
++def mlp_block(W, L, cfg, h, pre, st, comm, kern, t, dbg=None, vl=None):  # vl: dsv41vl VL programs only (layer.ffn_block)
+     """FFN sublayer of layer L on this rank's residual rows (h [R, 4, 5120] bf16, pre [R, 4] fp32) -> (h, pre_next)."""
+     if "cp_row0" not in st and not comm.single:
+         R = h.shape[0]
+         rank = torch.div(st["expert0"].reshape(1).to(torch.int64), E_LOCAL, rounding_mode="trunc")
+         st = dict(st, cp_row0=torch.div(rank, comm.tp, rounding_mode="trunc") * (comm.tp * R))
+     if dbg is not None:  # (DSV41CP_DBG) FFN internals into the list dbg
+-        return LY.ffn_block(W, L, cfg, h, pre, st, comm, kern, t, dbg=dbg)
+-    return LY.ffn_block(W, L, cfg, h, pre, st, comm, kern, t)
++        return LY.ffn_block(W, L, cfg, h, pre, st, comm, kern, t, dbg=dbg, vl=vl)
++    return LY.ffn_block(W, L, cfg, h, pre, st, comm, kern, t) if vl is None else LY.ffn_block(W, L, cfg, h, pre, st, comm, kern, t, vl=vl)
+ 
+ 
+ def store_expert_weights(store: str, L: int, rank: int, device=None) -> dict:
+diff --git a/sglang_neuron/models/dsv41/dsv41pf/layer.py b/sglang_neuron/models/dsv41/dsv41pf/layer.py
+index a21731f..4789fc9 100644
+--- a/sglang_neuron/models/dsv41/dsv41pf/layer.py
++++ b/sglang_neuron/models/dsv41/dsv41pf/layer.py
+@@ -547,19 +547,19 @@ def candidate_blocks(sc, bound, topk_blocks, bs):
+     return out
+ 
+ 
+-def ffn_block(W, L, cfg, h, pre, st, comm, kern, t, dbg=None):
++def ffn_block(W, L, cfg, h, pre, st, comm, kern, t, dbg=None, vl=None):  # vl: (bias_vl [E] fp32, mask [R] bool) in the VL programs only (dsv41vl); None: nothing added
+     """FFN sublayer (MoE) of layer L -> (h, pre_next)."""
+     x, pre_next, post, comb = ops.hc_front(h, pre, W["hc_ffn_fn"], W["hc_ffn_scale"], W["hc_ffn_base"],
+                                            W["ffn_norm"])
+     rt = kern.extras.get("route") if not comm.single else None
+     if rt is not None:  # NKI gate (kernels/route.py)
+-        w, idx = rt(x, W["gate_w"], W["gate_b"], cfg["route_scale"])
++        w, idx = rt(x, W["gate_w"], W["gate_b"], cfg["route_scale"]); w, idx = (w, idx) if vl is None else _vl_rows(vl, w, idx, *rt(x, W["gate_w"], vl[0], cfg["route_scale"]))  # noqa: E702 E501 (one line: the text path's source lines, which are in the HLO, do not move)
+     else:
+         if FIX_ROWS and x.shape[0] < FIX_ROWS:  # A1 (CPU; on the device FIX_ROWS selects the NKI gate above)
+             w, idx = fixed_rows(lambda x_: ops.route(x_, W["gate_w"], W["gate_b"], cfg["n_activated_experts"],
+-                                                     cfg["route_scale"]), x)
++                                                     cfg["route_scale"]), x); w, idx = (w, idx) if vl is None else _vl_rows(vl, w, idx, *fixed_rows(lambda x_: ops.route(x_, W["gate_w"], vl[0], cfg["n_activated_experts"], cfg["route_scale"]), x))  # noqa: E702 E501
+         else:
+-            w, idx = ops.route(x, W["gate_w"], W["gate_b"], cfg["n_activated_experts"], cfg["route_scale"])
++            w, idx = ops.route(x, W["gate_w"], W["gate_b"], cfg["n_activated_experts"], cfg["route_scale"]); w, idx = (w, idx) if vl is None else _vl_rows(vl, w, idx, *ops.route(x, W["gate_w"], vl[0], cfg["n_activated_experts"], cfg["route_scale"]))  # noqa: E702 E501
+     w = w * st["real"][:, None]
+     whot = None
+     if "hot_ids" in W and not comm.single:  # replicated hot experts: out of the EP dispatch, dense on the CP rows
+@@ -657,3 +657,10 @@ def _kv_src_xla(W, x, st):
+     ik = fp4_fq(ops.rope(ik, st["cosG"], st["sinG"]))
+     ck = fp4_e4m3_fq(ops.rope(lat, st["cosG"], st["sinG"]), 16)
+     return ck, ik, torch.cat([ckv, csc], -1)
++
++
++def _vl_rows(vl, w, idx, w_vl, idx_vl):
++    """DSV41_VL: rows of an image span route with bias_vl: the same gate kernel on the same rows, called
++    once more with bias_vl, row-selected (a row's choice depends only on its x and its bias -> bitwise a per-row bias)."""
++    m = vl[1].reshape(-1, 1).to(torch.bool)
++    return torch.where(m, w_vl, w), torch.where(m, idx_vl, idx)
+diff --git a/sglang_neuron/models/dsv41/dsv41serve/launch.py b/sglang_neuron/models/dsv41/dsv41serve/launch.py
+index 4ed8f3d..dc316a3 100644
+--- a/sglang_neuron/models/dsv41/dsv41serve/launch.py
++++ b/sglang_neuron/models/dsv41/dsv41serve/launch.py
+@@ -35,9 +35,12 @@ def apply_defaults(server_args) -> None:
+ 
+ def launch_problems(server_args, checkpoint_config, environ=os.environ) -> list:
+     problems = []
+-    if getattr(server_args, "enable_multimodal", None):
++    vl = environ.get("DSV41_VL", "0") == "1"
++    if getattr(server_args, "enable_multimodal", None) and not vl:
+         problems.append("--enable-multimodal: the DeepSeek-V4.1 Neuron engines serve the text decoder only (no vision "
+                         "tower)")
++    if vl:  # dsv41vl: images only on the PD deployment, ViT on the prefill node's dsv41cp engine
++        problems += vl_launch_problems(server_args, environ)
+     algo = getattr(server_args, "speculative_algorithm", None)
+     if algo and str(algo).upper() != "DSPARK":
+         problems.append(f"--speculative-algorithm {algo}: the GK's drafter is DSPARK")
+@@ -71,3 +74,28 @@ def rank_runtime_env(role) -> dict:
+         "NEURON_RT_DBG_INTRA_RDH_CHANNEL_BUFFER_SIZE": str(40 * 2**20),  # runtime default (the platform: 80 MiB)
+         "NEURON_RT_XU_COMPUTE_MAX_QUEUED_REQUESTS": "8",  # runtime / torch-neuronx default (the platform: 32)
+     }
++
++
++def vl_launch_problems(server_args, environ=os.environ) -> list:
++    """DSV41_VL=1: PD roles only (prefill dsv41cp + ENC2, decode GK), the PIL preprocessor, no request decompression
++    (it reads and inflates the whole body before the body limit), the pixel budget inequality."""
++    p = []
++    mode = str(getattr(server_args, "disaggregation_mode", "null") or "null")
++    if mode not in ("prefill", "decode"):
++        p.append(f"DSV41_VL=1: images are served by the PD deployment only (--disaggregation-mode {mode})")
++    if mode == "prefill" and environ.get("DSV41CP_ENC2", "1") != "1":
++        p.append("DSV41_VL=1 needs ENC2 on the prefill node (DSV41CP_ENC2=1, the release default)")
++    if getattr(server_args, "enable_multimodal", None):
++        be = str(getattr(server_args, "image_processor_backend", "auto") or "auto")
++        if be != "pil":
++            p.append(f"DSV41_VL=1: --image-processor-backend {be}; the served path is pil (DESIGN 4.1)")
++    if str(environ.get("SGLANG_ENABLE_REQUEST_DECOMPRESSION", "")).lower() in ("1", "true", "yes", "on"):
++        p.append("DSV41_VL=1 refuses SGLANG_ENABLE_REQUEST_DECOMPRESSION: it inflates the whole body before the "
++                 "request-body limit (DESIGN 4.5)")
++    try:
++        from dsv41vl import admit
++        admit.check_budget_config(int(getattr(server_args, "tokenizer_worker_num", 1) or 1), environ)
++    except ValueError as e:
++        p.append(str(e))
++    return p
++
+diff --git a/sglang_neuron/models/dsv41/dsv41serve/model.py b/sglang_neuron/models/dsv41/dsv41serve/model.py
+index 1dd7dcd..eae2882 100644
+--- a/sglang_neuron/models/dsv41/dsv41serve/model.py
++++ b/sglang_neuron/models/dsv41/dsv41serve/model.py
+@@ -114,6 +114,14 @@ class DSV41GKForCausalLM(NeuronModel):
+     def set_dspark_layers_to_capture(self, layer_ids) -> None:
+         """SGLang's DSPARK capture setting: the GK feeds its drafter from its own target layers (37-39)."""
+ 
++    if os.environ.get("DSV41_VL", "0") == "1":  # dsv41vl: both roles; without it no pad_input_ids at all
++        def pad_input_ids(self, input_ids, mm_inputs):
++            """Image positions -> the item's identity sentinels (SGLang's pad_mm_tokens, as models/deepseek_v4.py):
++            the prefill radix key and the decode slot reuse carry the image identity."""
++            from sglang.srt.managers.mm_utils import pad_mm_tokens
++
++            return pad_mm_tokens(input_ids, mm_inputs)
++
+     def __init__(self, config, quant_config=None, prefix: str = "", **kwargs):
+         super().__init__()
+         self.hf_config = config
+diff --git a/sglang_neuron/models/dsv41/dsv41serve/nonfinite.py b/sglang_neuron/models/dsv41/dsv41serve/nonfinite.py
+new file mode 100644
+index 0000000..6c8cf3c
+--- /dev/null
++++ b/sglang_neuron/models/dsv41/dsv41serve/nonfinite.py
+@@ -0,0 +1,331 @@
++"""First-token sampling with a finiteness check: a non-finite logits row fails its request, not the server.
++
++checked_sample(logits, sampling, ctx) is the prefill's first-token sampler (rank 0, fp32 logits [V] on the host):
++finite logits -> dsv41pf.engine._sample(logits, sampling), the same token as before; logits holding NaN, +inf or -inf
++-> -1, which the host's existing first-token broadcast turns into a failed request on every rank (5xx), so the
++scheduler keeps serving. Before returning -1, the calling thread prints one line
++
++    DSV41_NONFINITE_LOGITS {json}
++
++(print, flush: independent of the logger's level and of the dump thread), then queues a dump of the case for a
++background thread: <dir>/<UTC time>_<rid>/ with logits.npy (fp32), ids.npy (int64 prompt ids), images.json (an image
++request's image identities and spans, no pixels), meta.json (the call's facts) and DONE, written last. At most
++DUMP_CAP dumps a process; later cases only print the line and count in dumps_dropped.
++
++The dump directory: DSV41_PF_NONFINITE_DIR, else $PF_ROOT/nonfinite, else /mnt/nvme/dsv41_nonfinite;
++DSV41_PF_NONFINITE_DIR=off prints the line and writes no dump (deployments that keep no prompt ids on disk).
++
++A batched call (two requests' finals in one device call) with one non-finite member fails both members: the other
++member's hidden state came from the same device call, so its KV is not handed to the decode (fail_pair).
++
++A streamed PD request the check fails is reported to its decode (notify_decode_failed): the decode would otherwise wait
++for a hand-off that never comes, and the balancer, which watches a streamed request's prefill only after its decode
++answered, would keep the client waiting until it leaves. Each endpoint's send is checked and retried for at most
++NOTIFY_DEADLINE_S; an endpoint left unsent is logged as an error (the decode's waiting timeout then ends the request).
++
++Test switch (never in a serving configuration): DSV41_PF_FAULT=nonfinite_rid:<prefix> replaces, inside
++checked_sample only, the logits of requests whose rid starts with <prefix> by a copy holding NaN, +inf and -inf.
++"""
++from __future__ import annotations
++
++import json
++import os
++import queue
++import re
++import threading
++import time
++
++import numpy as np
++import torch
++
++DUMP_CAP = 32
++LINE = "DSV41_NONFINITE_LOGITS"
++_FAULT = os.environ.get("DSV41_PF_FAULT", "")
++_FAULT_PREFIX = _FAULT[len("nonfinite_rid:"):] if _FAULT.startswith("nonfinite_rid:") else None
++if _FAULT and _FAULT_PREFIX is None:
++    raise RuntimeError(f"DSV41_PF_FAULT={_FAULT}: only nonfinite_rid:<prefix> is known")
++
++_lock = threading.Lock()
++_state = {"queued": 0, "written": 0, "dumps_dropped": 0, "lines": 0, "errors": 0}
++_q: "queue.Queue" = queue.Queue()
++_thread = [None]
++_idle = threading.Condition(_lock)
++_pending = [0]
++
++
++def dump_dir():
++    """The dump root, or None for DSV41_PF_NONFINITE_DIR=off."""
++    d = os.environ.get("DSV41_PF_NONFINITE_DIR", "")
++    if d == "off":
++        return None
++    if d:
++        return d
++    root = os.environ.get("PF_ROOT", "")
++    return os.path.join(root, "nonfinite") if root else "/mnt/nvme/dsv41_nonfinite"
++
++
++def stats() -> dict:
++    with _lock:
++        return dict(_state)
++
++
++def _counts(lg: torch.Tensor) -> dict:
++    nan, pinf, ninf = torch.isnan(lg), torch.isposinf(lg), torch.isneginf(lg)
++    bad = (nan | pinf | ninf).nonzero().reshape(-1)[:16].tolist()
++    return {"nan": int(nan.sum()), "posinf": int(pinf.sum()), "neginf": int(ninf.sum()), "first": bad}
++
++
++def _inject(lg: torch.Tensor) -> torch.Tensor:
++    x = lg.detach().clone().float().reshape(-1)
++    x[0], x[min(1, x.numel() - 1)], x[min(2, x.numel() - 1)] = float("nan"), float("inf"), float("-inf")
++    return x
++
++
++def _safe(rid: str) -> str:
++    return re.sub(r"[^A-Za-z0-9._-]", "_", str(rid))[:128] or "rid"
++
++
++def _jsonable_sampling(sampling):
++    if not sampling:
++        return {}
++    return {k: (v if isinstance(v, (int, float, str, bool)) or v is None else str(v)) for k, v in dict(sampling).items()}
++
++
++def report(logits, ctx: dict, *, partner_of=None, faulted_member=None, counts=None) -> None:
++    """The line now (calling thread), the dump queued (background thread). ctx: rid (required), P, S, n_new, ids,
++    mm, sampling, mode ("single" / "paired"), partner, bucket, call_s, fault_injected."""
++    lg = logits.detach().float().reshape(-1).cpu()
++    c = counts if counts is not None else _counts(lg)
++    rid = str(ctx.get("rid"))
++    root = dump_dir()
++    with _lock:
++        _state["lines"] += 1
++        if root is None:
++            where = "off"
++        elif _state["queued"] >= DUMP_CAP:
++            _state["dumps_dropped"] += 1
++            where = "dropped"
++        else:
++            _state["queued"] += 1
++            where = os.path.join(root, time.strftime("%Y%m%dT%H%M%S", time.gmtime()) + f".{int(time.time() * 1e6) % 1000000:06d}Z_{_safe(rid)}")
++    meta = {"rid": rid, "t_utc": round(time.time(), 6), "P": ctx.get("P"), "S": ctx.get("S"), "n_new": ctx.get("n_new"),
++            "sampling": _jsonable_sampling(ctx.get("sampling")), "mode": ctx.get("mode", "single"),
++            "partner": ctx.get("partner"), "partner_of": partner_of, "faulted_member": faulted_member,
++            "bucket": ctx.get("bucket"), "call_s": ctx.get("call_s"), "fault_injected": bool(ctx.get("fault_injected")),
++            "counts": c, "dump": where}
++    print(f"{LINE} " + json.dumps(meta, default=str), flush=True)
++    if where in ("off", "dropped"):
++        return
++    ids = ctx.get("ids")
++    mm = ctx.get("mm")
++    imgs = None
++    if mm is not None:
++        imgs = [{"ident": str(int(im.ident)), "start": int(im.start), "end": int(im.end), "grid": [int(im.n_vit_h), int(im.n_vit_w)]}
++                for im in getattr(mm, "images", [])]
++    job = (where, lg.numpy().astype(np.float32, copy=True),
++           None if ids is None else np.asarray(ids, dtype=np.int64).copy(), imgs, meta)
++    with _lock:
++        _pending[0] += 1
++        if _thread[0] is None or not _thread[0].is_alive():
++            _thread[0] = threading.Thread(target=_writer, daemon=True, name="dsv41_nonfinite_dump")
++            _thread[0].start()
++    _q.put(job)
++
++
++def _writer():
++    while True:
++        where, lg, ids, imgs, meta = _q.get()
++        try:
++            os.makedirs(where, exist_ok=True)
++            np.save(os.path.join(where, "logits.npy"), lg)
++            if ids is not None:
++                np.save(os.path.join(where, "ids.npy"), ids)
++            if imgs is not None:
++                with open(os.path.join(where, "images.json"), "w") as f:
++                    json.dump(imgs, f)
++            with open(os.path.join(where, "meta.json"), "w") as f:
++                json.dump(meta, f, default=str)
++            open(os.path.join(where, "DONE"), "w").close()
++            with _lock:
++                _state["written"] += 1
++        except Exception as e:  # noqa: BLE001 (a dump never fails serving)
++            with _lock:
++                _state["errors"] += 1
++            print("DSV41_NONFINITE_DUMP_ERROR " + json.dumps({"dump": where, "error": repr(e)}), flush=True)
++        finally:
++            with _lock:
++                _pending[0] -= 1
++                _idle.notify_all()
++
++
++def flush_nonfinite_dumps(timeout_s: float = 60.0) -> bool:
++    """Wait until every queued dump is written (True) or timeout_s passed (False)."""
++    end = time.time() + timeout_s
++    with _lock:
++        while _pending[0] > 0:
++            left = end - time.time()
++            if left <= 0:
++                return False
++            _idle.wait(left)
++    return True
++
++
++def checked_sample(logits, sampling, ctx: dict | None = None) -> int:
++    """dsv41pf.engine._sample(logits, sampling) for finite logits; -1 (after the line and the queued dump) else."""
++    from dsv41pf.engine import _sample
++    ctx = dict(ctx or {})
++    ctx.setdefault("sampling", sampling)
++    if _FAULT_PREFIX is not None and str(ctx.get("rid", "")).startswith(_FAULT_PREFIX):
++        logits = _inject(logits)
++        ctx["fault_injected"] = True
++    if bool(torch.isfinite(logits).all()):
++        return _sample(logits, sampling)
++    report(logits, ctx, faulted_member=str(ctx.get("rid")) if ctx.get("mode") == "paired" else None)
++    return -1
++
++
++def fail_pair(toks, ctxs, outs) -> list:
++    """Rank 0, a batched call: when a member's token is -1 (non-finite, already reported), every other member is
++    reported too (partner_of = the faulted rid; its own logits) and all tokens become -1."""
++    bad = [k for k, t in enumerate(toks) if int(t) < 0]
++    if not bad:
++        return list(toks)
++    faulted = str(ctxs[bad[0]].get("rid"))
++    for k, t in enumerate(toks):
++        if int(t) >= 0:
++            lg = outs[k].get("logits")
++            report(lg if lg is not None else torch.zeros(1), ctxs[k], partner_of=faulted, faulted_member=faulted)
++    return [-1] * len(toks)
++
++
++# SGLang 43881a7's KV status channel, the one its prefill bootstrap failure (and sglang_patches.nixl_peer_refusal)
++# already uses to fail a room on the decode. notify_decode_failed sends the status message per endpoint itself, the way
++# send_kv_status_message does (NetworkAddress, _connect, the endpoint's send lock), because that method catches every
++# endpoint's send error and returns normally: through it a failed send would look delivered. The
++# decode's handling (apply_prefill_status, update_status) is what makes a repeated Failed for a room harmless.
++_CONN = "sglang.srt.disaggregation.common.conn"
++_NET = "sglang.srt.utils.network"
++NOTIFY_TARGETS_MD5 = {(_CONN, "CommonKVManager._room_notify_targets"): "4458842a2e19c357659231dc25d79d93",
++                      (_CONN, "CommonKVManager.record_failure"): "c356974ace971d8311aeaf794a2548dd",
++                      (_CONN, "CommonKVManager.send_kv_status_message"): "8aeaa35a093c57c15f7c5173261340e8",
++                      (_CONN, "CommonKVManager.apply_prefill_status"): "bc671b64e084a2655c125d8770ee410f",
++                      (_CONN, "CommonKVManager._encode_kv_status_message"): "03ef61a107cd8201bdb58bdd68f45374",
++                      (_CONN, "CommonKVManager._connect"): "42fb9d649fb31515ba5c829d14ef93c5",
++                      (_CONN, "CommonKVManager._send_multipart_locked"): "8cad5e6c8c00c0930dc9f39213312ea1",
++                      (_CONN, "CommonKVManager.update_status"): "3957aa78394858a23f22fb85ef4243b6",
++                      (_NET, "NetworkAddress"): "a2c55a2b896811583bf5232ba73fcc1f",
++                      (_NET, "_is_ipv6"): "1fd48941342e1a2e87950c35c4837efe",
++                      (_NET, "_wrap"): "f528e8fa4385e276ba652039f4ff4cf9"}
++NOTIFY_LINE = "DSV41_NONFINITE_DECODE_NOTIFIED"
++NOTIFY_REASON = "the prefill failed: non-finite first-token logits"
++# The whole report, retries included, ends within NOTIFY_DEADLINE_S of its start. It runs on every prefill rank inside
++# the scheduler loop (_final_done), so no other request on the prefill moves while it runs: 0.5 s is about one or two
++# final calls (0.26 s for 724 new tokens, 1.09 s for 11232 in our logs; the observed event's call 0.256 s), paid
++# only when a send fails, for an event seen twice in our tests. Every attempt is non-blocking (zmq.NOBLOCK, the send
++# lock waited for at most the time left), so this is a real bound; SGLang's own send blocks up to its SNDTIMEO (30 s
++# with the default decode allocation policy). The errors a retry can clear are short: a cached socket that _connect
++# replaces once its monitor reports the disconnect (a fresh PUSH socket queues at once), or the endpoint's send lock
++# held by another sender thread for one send. A failure that outlasts the deadline means that decode endpoint or the
++# channel is down (not covered here): it is logged as not notified and the decode's waiting timeout ends the
++# request. Even the slowest successful retry stays far inside the 30 s error-end bound we test with.
++NOTIFY_DEADLINE_S = 0.5
++NOTIFY_BACKOFF_S = (0.02, 0.04, 0.08, 0.16)  # the waits before the retries of the endpoints whose send raised
++
++
++def check_decode_notify() -> None:
++    """The prefill host's start (PrefillHostCP): refuse an SGLang whose KV status channel is not the pinned one."""
++    from sglang_neuron.sglang_patches import source_guard
++
++    source_guard.check_targets(NOTIFY_TARGETS_MD5, __name__)
++
++
++def _send_status(mgr, targets, parts, deadline):
++    """One KV status message (parts) to each (endpoint, port) of targets, as send_kv_status_message sends it, but
++    without blocking and keeping each endpoint's outcome; the endpoints whose send raised are retried after
++    NOTIFY_BACKOFF_S while the deadline (time.monotonic()) allows -> (sent, {target: last error} of the unsent ones,
++    retry rounds). A send that raised queued nothing (ZMQ queues a multipart message whole or not at all), so a retry
++    never sends a message to an endpoint twice."""
++    import zmq
++    from sglang.srt.utils.network import NetworkAddress
++
++    pending, errors, rounds = list(targets), {}, 0
++    for k in range(len(NOTIFY_BACKOFF_S) + 1):
++        if k:
++            wait = NOTIFY_BACKOFF_S[k - 1]
++            if time.monotonic() + wait >= deadline:
++                break
++            time.sleep(wait)
++            rounds += 1
++        failed = []
++        for target in pending:
++            try:
++                na = NetworkAddress(target[0], target[1])
++                endpoint = na.to_tcp()
++                sock = mgr._connect(endpoint, is_ipv6=na.is_ipv6)
++                lock = mgr._socket_send_locks[endpoint]
++                if not lock.acquire(timeout=max(0.0, deadline - time.monotonic())):
++                    raise TimeoutError("the endpoint's send lock stayed busy")
++                try:
++                    sock.send_multipart(parts, flags=zmq.NOBLOCK)
++                finally:
++                    lock.release()
++            except Exception as e:  # noqa: BLE001 - kept per endpoint, retried, then reported
++                errors[target] = f"{type(e).__name__}: {e}"[:200]
++                failed.append(target)
++        pending = failed
++        if not pending:
++            break
++    return len(targets) - len(pending), {t: errors[t] for t in pending}, rounds
++
++
++def notify_decode_failed(req, rank: int, reason: str = NOTIFY_REASON) -> int:
++    """Every prefill rank, after a request's final failed here (finish_failed): for a streamed PD request, tell the
++    decode endpoints of its room (the transfer infos its decode registered at bootstrap) that the transfer failed,
++    through SGLang's KV status channel (record_failure, then a KVPoll.Failed status message to each endpoint, as a
++    prefill bootstrap failure does; sent per endpoint with bounded retries, _send_status). The decode's receiver then
++    polls Failed (its poll is MIN-reduced over the decode ranks, so one decode rank told fails the request on all), and
++    SGLang aborts the request with an error and releases it (disaggregation/decode.py: the Failed branches of the
++    prealloc and transfer queues; dsv41serve.worker drops its planned slot), so the client's stream ends with an error.
++    A repeated Failed for a room (every prefill rank tells its endpoints) is harmless on the decode: apply_prefill_status
++    records the same reason again and update_status sets Failed again, and a room the decode has already cleared is
++    dropped ("late status"), not recreated. A non-streamed request is not reported: the balancer answers it with the
++    prefill's 5xx and drops its decode half, as before. Never raises. Returns the number of endpoints actually sent to
++    (0: not streamed, SGLang's fake warm-up, not a PD request, no endpoint, every send failed). Rank 0 prints NOTIFY_LINE
++    {rid, room, rank, endpoints (sent), targets, failed (not sent), retries (rounds), s, error}; another rank prints
++    it only when one of its endpoints stayed unsent. error is null only when every target was sent to."""
++    room = getattr(req, "bootstrap_room", None)
++    sender = getattr(req, "disagg_kv_sender", None)
++    if (not getattr(req, "stream", False) or room is None or sender is None
++            or str(getattr(req, "bootstrap_host", "")) == "2.2.2.2"):
++        return 0
++    t0 = time.monotonic()
++    targets, sent, unsent, rounds, err = [], 0, {}, 0, None
++    try:
++        from sglang.srt.disaggregation.base.conn import KVPoll
++
++        mgr = sender.kv_mgr
++        targets = mgr._room_notify_targets(int(room))
++        mgr.record_failure(int(room), reason)
++        if targets:
++            parts = mgr._encode_kv_status_message(bootstrap_room=int(room), status=KVPoll.Failed,
++                                                  failure_reason=reason)
++            sent, unsent, rounds = _send_status(mgr, targets, parts, t0 + NOTIFY_DEADLINE_S)
++    except Exception as e:  # noqa: BLE001 - the request is failed already; the decode then waits as before
++        err = f"{type(e).__name__}: {e}"[:300]
++    failed = len(targets) - sent
++    if err is None and failed:
++        err = (f"{failed} of {len(targets)} endpoints not sent to within {NOTIFY_DEADLINE_S} s: "
++               + next(iter(unsent.values()), "?"))
++    if rank == 0 or err:
++        print(NOTIFY_LINE + " " + json.dumps({"rid": str(req.rid), "room": int(room), "rank": rank, "endpoints": sent,
++                                              "targets": len(targets), "failed": failed, "retries": rounds,
++                                              "s": round(time.monotonic() - t0, 4), "error": err}), flush=True)
++    return sent
++
++
++def release_line(rid, eng, prefill_device: dict | None = None) -> None:
++    """Rank 0, after a failed final's release: which per-request engine state is still held (all false = released)."""
++    held = {"small": rid in getattr(eng, "_small", {}), "winhead": rid in getattr(eng, "_winhead", {}),
++            "inflight": rid in getattr(eng, "_inflight", {}),
++            "prefill_device": any(v[0] == rid for v in (prefill_device or {}).values())}
++    print("DSV41_NONFINITE_RELEASED " + json.dumps({"rid": str(rid), "held": held}), flush=True)
+diff --git a/sglang_neuron/models/dsv41/dsv41serve/prefill_host_cp.py b/sglang_neuron/models/dsv41/dsv41serve/prefill_host_cp.py
+index 0f85345..1c82991 100644
+--- a/sglang_neuron/models/dsv41/dsv41serve/prefill_host_cp.py
++++ b/sglang_neuron/models/dsv41/dsv41serve/prefill_host_cp.py
+@@ -34,6 +34,7 @@ _PF_REQ_TIMES = os.environ.get("DSV41_PF_REQ_TIMES", "0") == "1"  # TTFT item: S
+ import torch
+ 
+ logger = logging.getLogger(__name__)
++_VL_ON = os.environ.get("DSV41_VL", "0") == "1"  # dsv41vl: image requests; 0: as 6b157ec
+ 
+ PREFILL_DEVICE: dict = {}  # room -> (key, P, rows_from, first_token, block_table [pages] int32)
+ ENGINE = None
+@@ -59,6 +60,8 @@ class PrefillHostCP:
+         from dsv41serve.prefill_host import _tp_group
+ 
+         self.rank = rank
++        from dsv41serve import nonfinite as _nf  # (an unknown DSV41_PF_FAULT value refuses the start)
++        _nf.check_decode_notify()  # (an SGLang whose KV status channel is not the pinned one refuses the start)
+         self.D = Dist(external=True)
+         t0 = time.time()
+         self.eng = ENGINE = PrefillEngineCP(dist=self.D, n_layers=40, log=self.D.log)
+@@ -119,6 +122,11 @@ class PrefillHostCP:
+ 
+     def release_rid(self, rid) -> None:
+         """SGLang finished a request: its hand-off state goes with record_done."""
++        if _VL_ON:
++            self.__dict__.get("_mm", {}).pop(str(rid), None)
++
++    def _mm_plan(self, req):
++        return _mm_plan_of(self, req)
+ 
+     def _ids_full(self, ids, end: int) -> dict:
+         """ids_full = the request's tokens [0, end) (the engine's Engram look-back and the tail re-run over a radix-cached
+@@ -204,12 +212,16 @@ class PrefillHostCP:
+                 rp["fwd"] += 1
+             import json
+ 
++            vl = _VL_ON and _has_images(req)
+             rp["f"].write(json.dumps({"t": round(time.time(), 3), "fwd": rp["fwd"], "i": i, "n_in_batch": n,
+                                       "rid": rid, "prefix_len": int(prefix), "n": int(end - prefix),
+                                       "is_last": bool(is_last), "P": len(ids),
+                                       # HiCache: the prefix tokens this request matched in the host tier (reloaded)
+-                                      "host_hit": int(getattr(req, "host_hit_length", 0) or 0)}) + "\n")
++                                      "host_hit": int(getattr(req, "host_hit_length", 0) or 0),
++                                      **({"vl": True} if vl else {})}) + "\n")
+             rp["f"].flush()
++            if vl:  # an image request's ids hold 62-bit sentinels: not saved (replay serves text requests only)
++                return
+             if rid not in rp["saved"]:
+                 np.save(os.path.join(d, f"{rid}.npy"), np.asarray(ids, dtype=np.int32))
+                 rp["saved"].append(rid)
+@@ -249,6 +261,8 @@ class PrefillHostCP:
+             self.eng.abort(key)
+             self.rows_from.pop(key, None)
+             self._ids.pop(key, None)
++            if _VL_ON:
++                self.__dict__.get("_mm", {}).pop(key, None)
+             self.inflight.discard(key)
+         pairs, partner_of = self._plan_pairs(batch, host_load_failed, unserved_reasons)
+         done = set()  # batch indices already served as a pair's partner
+@@ -265,17 +279,33 @@ class PrefillHostCP:
+                 finish_failed(req, "the DeepSeek-V4.1 server does not serve " + ", ".join(reasons), 400,
+                               "BadRequestError")
+                 continue
++            mm = None
++            if _VL_ON and _has_images(req):
++                mm, err = self._mm_plan(req)
++                if err is not None:  # every rank: the same verdict (MIN all-reduce in _mm_plan), before any program
++                    finish_failed(req, err, 400, "BadRequestError")
++                    if i in pairs:  # its partner runs a single final
++                        self._vl_unpaired[pairs[i]] = "the pair's head was rejected at admission"
++                    continue
+             c = self._prep(batch, req, i, page, t_entry)
+             ids, P, prefix, end, is_last, R, bt, loaded = (c[k] for k in ("ids", "P", "prefix", "end", "is_last", "R",
+                                                                            "bt", "loaded"))
++            mm2 = None
++            if i in pairs and mm is not None:  # dsv41vl: an image pair -- the partner's plan and admission, on every
++                # rank in the same order, before any program; a rejected partner fails, the head runs a single final
++                mm2, err2 = self._mm_plan(batch.reqs[pairs[i]])
++                if err2 is not None:
++                    finish_failed(batch.reqs[pairs[i]], err2, 400, "BadRequestError")
++                    done.add(pairs.pop(i))
++                    self._vl_unpaired[i] = "the pair's partner was rejected at admission"
+             if i in pairs:  # batched finals (DSV41CP_BATCH_FINALS): this final and its partner in ONE engine call
+                 j = pairs[i]
+                 c2 = self._prep(batch, batch.reqs[j], j, page, time.time())
+                 done.add(j)
+                 cs = [c, c2]
+                 rq = [dict(ids_chunk=x["ids"][x["prefix"]:x["end"]], block_table=x["bt"],
+-                           prefix_len=x["prefix"], key=x["rid"], ids_full=x["ids"][:x["end"]])
+-                      for x in cs]
++                           prefix_len=x["prefix"], key=x["rid"], ids_full=x["ids"][:x["end"]], **_mm_kw(m_))
++                      for x, m_ in zip(cs, (mm, mm2))]
+                 _th = time.time(); self._next_hint(batch, max(i, j), c2, page); c["hint_s"] = c2["hint_s"] = time.time() - _th
+                 t0 = time.time()
+                 self.wd.start(f"prefill_finals {c['rid']} + {c2['rid']}", sum(x["end"] - x["prefix"] for x in cs))
+@@ -285,9 +315,19 @@ class PrefillHostCP:
+                 self.stats["calls"] += 1
+                 self.stats["pairs"] = self.stats.get("pairs", 0) + 1
+                 toks = []
+-                for x, o in zip(cs, outs):  # rank 0: each request's first token from its own logits and sampling,
+-                    # exactly as prefill_step's final does (_sample(logits, sampling)); the engine call ran with none
+-                    toks.append(self._first_token(o, x["req"]) if self.rank == 0 else 0)
++                batched = all((o.get("timing") or {}).get("batched") for o in outs)
++                ctxs = [dict(P=x["P"], S=x["prefix"], n_new=x["end"] - x["prefix"], ids=x["ids"][:x["end"]], mm=m_,
++                             sampling=sampling_of(x["req"]), mode="paired" if batched else "single",
++                             partner=cs[1 - k_]["rid"] if batched else None, call_s=round(dt, 3),
++                             bucket=((o.get("timing") or {}).get("chunks") or [(None, None)])[0][1], rid=x["rid"])
++                        for k_, (x, o, m_) in enumerate(zip(cs, outs, (mm, mm2)))] if self.rank == 0 else None
++                for k_, (x, o) in enumerate(zip(cs, outs)):  # rank 0: each request's first token from its own logits
++                    # and sampling, exactly as prefill_step's final does (_sample(logits, sampling)); the engine call
++                    # ran with none
++                    toks.append(self._first_token(o, x["req"], ctxs[k_]) if self.rank == 0 else 0)
++                if self.rank == 0 and batched:  # one device call: a non-finite member fails both (dsv41serve.nonfinite)
++                    from dsv41serve.nonfinite import fail_pair
++                    toks = fail_pair(toks, ctxs, outs)
+                 toks = [int(t) for t in _bcast_ints(toks, self.group)]
+                 if self.rank == 0:
+                     tm = [o.get("timing", {}) for o in outs]
+@@ -298,6 +338,8 @@ class PrefillHostCP:
+                 for k_, (x, o, tok) in enumerate(zip(cs, outs, toks)):
+                     o.setdefault("timing", {})["partner"] = cs[1 - k_]["rid"]
+                     first[x["i"]] = self._final_done(x, o, tok, dt, t0, finish_failed)
++                    if mm is not None:
++                        _vl_final(x["rid"], o, cs[1 - k_]["rid"], self.eng)
+                 continue
+             if host_load_failed and loaded > 0 and rid not in self.inflight:
+                 # a HiCache load of this batch failed on some rank (worker._hicache_consume): this request's first call
+@@ -326,7 +368,7 @@ class PrefillHostCP:
+                     self.wd.start(f"recompute {rid} [{s0}, {e0}) of {P}", e0 - s0)
+                     self.eng.prefill_step(ids[s0:e0], np.arange(s0, e0, dtype=np.int64),
+                                           self._block_table(batch, req, e0, page), s0, False, key=rid,
+-                                          sampling=sampling_of(req), **self._ids_full(ids, e0))
++                                          sampling=sampling_of(req), **self._ids_full(ids, e0), **_mm_kw(mm))
+                     self.wd.stop()
+                     self.stats["calls"] += 1
+                     s0 = e0
+@@ -335,9 +377,20 @@ class PrefillHostCP:
+             _th = time.time(); self._next_hint(batch, i, c, page); c["hint_s"] = time.time() - _th
+             t0 = time.time()
+             self.wd.start(f"prefill_step {rid} [{prefix}, {end}) of {P}", end - prefix)
+-            out = self.eng.prefill_step(ids[prefix:end],
+-                                        np.arange(prefix, end, dtype=np.int64), bt, prefix, is_last, key=rid,
+-                                        sampling=sampling_of(req), **self._ids_full(ids, end))
++            try:
++                out = self.eng.prefill_step(ids[prefix:end],
++                                            np.arange(prefix, end, dtype=np.int64), bt, prefix, is_last, key=rid,
++                                            sampling=sampling_of(req), **self._ids_full(ids, end), **_mm_kw(mm))
++            except Exception as e:  # noqa: BLE001
++                self.wd.stop()
++                if mm is None or type(e).__name__ != "CacheInvariant":
++                    raise
++                # dsv41vl: decided on the host before any program, identically on every rank
++                self.stats["vl_cache_invariant"] = self.stats.get("vl_cache_invariant", 0) + 1
++                self.eng.abort(rid)
++                self.inflight.discard(rid)
++                finish_failed(req, f"VL_CACHE_INVARIANT: {e}", 500)
++                continue
+             self.wd.stop()
+             dt = time.time() - t0
+             self.stats["calls"] += 1
+@@ -347,6 +400,8 @@ class PrefillHostCP:
+             tok = int(out.get("first_token", 0)) if self.rank == 0 else 0
+             tok = int(_bcast_ints([tok], self.group)[0])
+             first[i] = self._final_done(c, out, tok, dt, t0, finish_failed)
++            if mm is not None:
++                _vl_final(rid, out, None, self.eng, why=self._vl_unpaired.get(i))
+         return first
+ 
+     @staticmethod
+@@ -380,6 +435,7 @@ class PrefillHostCP:
+                 self._BA = BA if (BA.ON and os.environ.get("DSV41_PF_PAIR", "1") != "0") else None
+             except ImportError:
+                 self._BA = None
++        self._vl_unpaired = {}  # dsv41vl: batch index -> why an image final runs alone (VL_FINAL)
+         if self._BA is None:
+             return {}, {}
+         cand = []
+@@ -393,18 +449,30 @@ class PrefillHostCP:
+             if end < P or (host_load_failed and loaded > 0 and str(req.rid) not in self.inflight):
+                 continue
+             if self._BA.eligible(self.eng, prefix, P):
+-                cand.append((i, dict(ids_full=ids[:end], prefix_len=prefix, key=str(req.rid))))
++                cand.append((i, dict(ids_full=ids[:end], prefix_len=prefix, key=str(req.rid),
++                                     **({"mm": True} if _VL_ON and _has_images(req) else {}))))
+         pairs, used = {}, set()
++        why = {}  # dsv41vl: an image candidate's first refusal by another image candidate (VL_FINAL's reason)
+         for a in range(len(cand)):
+             if cand[a][0] in used:
+                 continue
+             for b in range(a + 1, len(cand)):
+                 if cand[b][0] in used:
+                     continue
+-                if self._BA.fallback_reason(self.eng, [cand[a][1], cand[b][1]]) is None:
++                fr = self._BA.fallback_reason(self.eng, [cand[a][1], cand[b][1]])
++                if fr is None:
+                     pairs[cand[a][0]] = cand[b][0]
+                     used.update((cand[a][0], cand[b][0]))
+                     break
++                if cand[a][1].get("mm") and cand[b][1].get("mm"):
++                    why.setdefault(cand[a][0], fr)
++                    why.setdefault(cand[b][0], fr)
++        if _VL_ON:
++            self._vl_unpaired = {i: why.get(i, "no image partner in the forward") for i, c in cand
++                                 if c.get("mm") and i not in used}
++            self._vl_unpaired.update({i: "not a pairing candidate (final call S < tail_start, or a load recompute)"
++                                      for i, r in enumerate(batch.reqs) if _has_images(r)
++                                      and i not in self._vl_unpaired and i not in used})
+         if cand:
+             pd = self.__dict__.setdefault("_pair_dist", {1: 0, 2: 0, 3: 0, 4: 0})
+             pd[min(len(cand), 4)] += 1
+@@ -456,17 +524,18 @@ class PrefillHostCP:
+             {"P": len(req.origin_input_ids), "prefix": int(req.prefix_len), "room": getattr(req, "bootstrap_room", None),
+              "call_w": round(now_w, 4), "t": w}))
+ 
+-    def _first_token(self, out, req) -> int:
++    def _first_token(self, out, req, ctx=None) -> int:
+         """Rank 0: the request's first token from the call's logits with its own sampling (dsv41pf.engine._sample, as
+-        prefill_step's final); the engine's own first_token when the out carries no logits."""
++        prefill_step's final; -1 for non-finite logits, dsv41serve.nonfinite); the engine's own first_token when the
++        out carries no logits or the engine already failed it (-1: reported there)."""
+         from dsv41serve.prefill_host import sampling_of
+ 
+         lg = out.get("logits")
+-        if lg is None:
++        if lg is None or int(out.get("first_token", 0)) < 0:
+             return int(out.get("first_token", 0))
+-        from dsv41pf.engine import _sample
++        from dsv41serve.nonfinite import checked_sample
+ 
+-        return int(_sample(lg, sampling_of(req)))
++        return int(checked_sample(lg, sampling_of(req), dict(ctx or {}, rid=str(req.rid))))
+ 
+     def _p0_dump(self, P: int, bt) -> None:
+         """DSV41CP_P0_DUMP=<dir> (diagnostic, the FP8-KV P0 check): on every rank, after the final call of
+@@ -496,6 +565,12 @@ class PrefillHostCP:
+         self._ids.pop(rid, None)
+         if tok < 0:
+             finish_failed(req, "the prefill failed")
++            from dsv41serve.nonfinite import notify_decode_failed
++            notify_decode_failed(req, self.rank)  # every rank: a streamed PD request's decode fails it too
++            self.eng.release(rid)  # every rank: the failed final's small regions and win_head state
++            if self.rank == 0:
++                from dsv41serve.nonfinite import release_line
++                release_line(rid, self.eng, PREFILL_DEVICE)
+             return 0
+         fake = str(getattr(req, "bootstrap_host", "")) == "2.2.2.2"  # SGLang's warm-up: nothing pushes it
+         if fake:
+@@ -530,3 +605,93 @@ class PrefillHostCP:
+                         v[0], v[len(v) // 2], v[-1], self._finals_n)
+             ts_.clear()
+         return tok
++
++
++# ---- dsv41vl (DSV41_VL=1): image requests ------------------------------------------------------------------------
++def _has_images(req) -> bool:
++    mi = getattr(req, "multimodal_inputs", None)
++    return mi is not None and bool(getattr(mi, "mm_items", None))
++
++
++def _mm_kw(mm) -> dict:
++    """prefill_step's mm argument only for an image request (a text request's call is 6b157ec's call)."""
++    return {} if mm is None else {"mm": mm}
++
++
++def _vl_final(rid, out, partner, eng, why=None) -> None:
++    """Rank 0, an image request's final: VL_FINAL <t> <rid> <batched 0|1> <partner rid or -> <reason> (the reason is
++    the rest of the line; "-" for a batched final). A planned pair whose engine call fell back to two single finals
++    (dsv41cp.batch: VL_PAIR_FALLBACK) has a partner but no "batched" timing."""
++    if getattr(eng, "rank", 0) != 0:
++        return
++    from dsv41vl import event
++    tm = (out or {}).get("timing", {}) or {}
++    if tm.get("batched"):
++        event("VL_FINAL", rid, 1, partner, "-")
++        return
++    event("VL_FINAL", rid, 0, "-", "the planned pair fell back to single finals" if partner else (why or "pairing off"))
++
++
++def _mm_plan_of(host, req):
++    """(MMPlan, None) or (None, error text). Built at the request's first call, then reused; the pass / fail verdict
++    is MIN all-reduced over the prefill group before any device program or collective."""
++    rid = str(req.rid)
++    cache = host.__dict__.setdefault("_mm", {})
++    if rid in cache:
++        return cache[rid], None
++    from dsv41vl import plan as PL
++    from dsv41vl import vlprog as VLP
++    from dsv41vl import event, vocab_size
++    ids = host._arr(rid, req.origin_input_ids)
++    err = None
++    try:
++        if VLP.FAULT == "bad_plan" and not host.__dict__.get("_vl_bad_done"):  # test switch
++            host._vl_bad_done = True
++            raise PL.PlanError(0, "DSV41_VL_FAULT=bad_plan (injected)")
++        from dsv41vl import VIT_BUCKETS, force_bucket
++        mm = PL.build(req.multimodal_inputs.mm_items, ids, len(ids), vocab_size(),
++                      max_bucket=force_bucket() or VIT_BUCKETS[-1])
++    except PL.PlanError as e:
++        mm, err = None, str(e)
++    ok = torch.tensor([0 if err is not None else 1], dtype=torch.int64)
++    if host.group is not None:
++        import torch.distributed as dist
++        dist.all_reduce(ok, op=dist.ReduceOp.MIN, group=host.group)
++    if int(ok[0]) == 0:
++        host.stats["vl_plan_rejects"] = host.stats.get("vl_plan_rejects", 0) + 1
++        msg = err or "the image plan failed on another rank"
++        logger.warning("DSv41 prefill (cp): VL_PLAN_REJECT %s (rank %d): %s", rid, host.rank, msg)
++        return None, msg
++    cache[rid] = mm
++    while len(cache) > 64:  # finished requests drop theirs (release_rid); this is the backstop
++        cache.pop(next(iter(cache)))
++    if host.rank == 0:
++        event("VL_REQ", rid, len(mm.images))
++        event("VL_IDS", rid, _ids_sha(ids))  # the decode writes the same line for the same rid
++        _img_events(rid, mm)
++    return mm, None
++
++
++def _ids_sha(ids) -> str:
++    """sha256 of the prompt ids as int64 little-endian (the sentinel-padded origin_input_ids)."""
++    import hashlib
++    return hashlib.sha256(np.ascontiguousarray(np.asarray(ids, dtype="<i8")).tobytes()).hexdigest()
++
++
++def _img_events(rid, mm) -> None:
++    """One VL_IMG line an image (rid, index, span start, span length, ViT grid, sha256 of the bf16 patches as the
++    processor made them), hashed on a daemon thread off the request's path."""
++    import threading
++
++    from dsv41vl import event
++
++    def work(images=list(mm.images)):
++        import hashlib
++        for i, im in enumerate(images):
++            try:
++                h = hashlib.sha256(im.feature.contiguous().view(torch.int16).numpy().tobytes()).hexdigest()
++            except Exception as e:  # noqa: BLE001 (an evidence line only)
++                h = f"error:{type(e).__name__}"
++            event("VL_IMG", rid, i, im.start, im.span_len, f"{im.n_vit_h}x{im.n_vit_w}", h)
++    threading.Thread(target=work, daemon=True, name=f"vl_img_{rid}").start()
++

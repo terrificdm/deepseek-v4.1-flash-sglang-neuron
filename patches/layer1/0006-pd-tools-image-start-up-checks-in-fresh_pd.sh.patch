@@ -1,0 +1,985 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: terrificdm <62762145+terrificdm@users.noreply.github.com>
+Date: Fri, 1 Jan 2027 04:00:00 +0000
+Subject: [PATCH 6/6] pd tools: image start-up checks in fresh_pd.sh
+
+With DSV41_VL=1, fresh_pd.sh compares the image preprocessing of both
+nodes' tokenizers before it starts the servers (vl_tokcheck.py) and, after
+the text warm-up, sends one untimed and three timed image requests
+(vl_perf.py --startup). pd_remote.sh exports the driver's DSV41_PD_ENV again
+after the remote login files.
+---
+ tools/dsv41/pd/fresh_pd.sh                  |  10 +
+ tools/dsv41/pd/pd_remote.sh                 |   5 +
+ tools/dsv41/vision/testdata/perf_seeds.json |   3 +
+ tools/dsv41/vision/vl_perf.py               | 472 ++++++++++++++++++++
+ tools/dsv41/vision/vl_tokcheck.py           | 103 +++++
+ tools/dsv41/vision/vlcommon.py              | 316 +++++++++++++
+ 6 files changed, 909 insertions(+)
+ create mode 100644 tools/dsv41/vision/testdata/perf_seeds.json
+ create mode 100644 tools/dsv41/vision/vl_perf.py
+ create mode 100644 tools/dsv41/vision/vl_tokcheck.py
+ create mode 100644 tools/dsv41/vision/vlcommon.py
+
+diff --git a/tools/dsv41/pd/fresh_pd.sh b/tools/dsv41/pd/fresh_pd.sh
+index 521bdc8..f32f9d0 100755
+--- a/tools/dsv41/pd/fresh_pd.sh
++++ b/tools/dsv41/pd/fresh_pd.sh
+@@ -19,6 +19,13 @@ PFL=$PF_ROOT/logs; DCL=$DEC_ROOT/logs
+ echo "[$(date +%T)] stopping"
+ $HERE/stop_pd.sh all || { echo "FRESH_PD_FAILED stop (processes left)"; exit 1; }
+ sleep 80
++if [ "${DSV41_VL:-0}" = 1 ]; then  # vision (DESIGN 9): both tokenizers' preprocessing digests must agree (C-2)
++  V=$DSV41_REPO/tools/dsv41/vision
++  dp=$(TMO=600 $HERE/pd_remote.sh prefill "source $N/node_env.sh prefill >/dev/null 2>&1; nice -n 19 python3 -B $V/vl_tokcheck.py --digest" | grep -a '^VL_TOKCHECK ' | tail -1)
++  dd=$(TMO=600 $HERE/pd_remote.sh decode "source $N/node_env.sh decode >/dev/null 2>&1; nice -n 19 python3 -B $V/vl_tokcheck.py --digest" | grep -a '^VL_TOKCHECK ' | tail -1)
++  echo "VL_TOKCHECK prefill ${dp#VL_TOKCHECK }"; echo "VL_TOKCHECK decode ${dd#VL_TOKCHECK }"
++  [ -n "$dp" ] && [ "$dp" = "$dd" ] || { echo "FRESH_PD_FAILED tokcheck"; exit 1; }
++fi
+ echo "[$(date +%T)] starting"
+ TMO=300 $HERE/pd_remote.sh prefill "bash $N/start_node.sh prefill pf_$T HICACHE_RATIO=${HICACHE_RATIO:-8} ${PD_ENV:-} ${PF_ENV:-}" | grep -E 'started|BUSY' || { echo "FRESH_PD_FAILED prefill start"; exit 1; }
+ TMO=300 $HERE/pd_remote.sh decode "bash $N/start_node.sh decode dec_$T DSV41_SYNTHETIC_AL=$AL DSV41_SYNTHETIC_SEED=${SEED:-0} ${PD_ENV:-} ${DEC_ENV:-}" | grep -E 'started|BUSY' || { echo "FRESH_PD_FAILED decode start"; exit 1; }
+@@ -47,6 +54,9 @@ for i in $(seq 12); do
+   else ok=0; echo "  warm-up request $i failed: ${r:0:200}"; fi
+ done
+ [ $ok -ge 3 ] || { echo "FRESH_PD_FAILED warm-up did not settle"; exit 1; }
++if [ "${DSV41_VL:-0}" = 1 ]; then  # vision (DESIGN 9): 1 untimed small-image request, then large / mid / small timed
++  python3 -B $DSV41_REPO/tools/dsv41/vision/vl_perf.py --startup --url http://$DEC:8000 --tag $T || { echo "FRESH_PD_FAILED vl startup requests"; exit 1; }
++fi
+ # the stall watcher (60 s without engine progress with requests in flight -> pd_hang_capture.sh; STALL lines in
+ # $PF_ROOT/logs/stall_<tag>.txt)
+ [ "${STALL_WATCH:-1}" = 1 ] && TMO=60 $HERE/pd_remote.sh prefill "setsid nohup bash $N/pd_stall_watch.sh $T 60 > /dev/null 2>&1 < /dev/null &" > /dev/null
+diff --git a/tools/dsv41/pd/pd_remote.sh b/tools/dsv41/pd/pd_remote.sh
+index 0bacb4c..1751992 100755
+--- a/tools/dsv41/pd/pd_remote.sh
++++ b/tools/dsv41/pd/pd_remote.sh
+@@ -8,6 +8,11 @@
+ HERE=$(cd "$(dirname "$0")" && pwd)
+ source $HERE/load_env.sh || exit 2
+ NODE=${1:?prefill or decode}; shift; CMD="$*"
++# vision checkout: the nodes' login shells (bash -lc) may export a DSV41_PD_ENV of their own (for example
++# a /root/.profile hook); the driver's DSV41_PD_ENV and the job id DSV41_VJOB are exported again in front of the
++# command, after the login files, so the node loads the environment file this driver loaded
++FWD=""; for v in DSV41_PD_ENV DSV41_VJOB; do [ -n "${!v:-}" ] && FWD+="export $v=$(printf %q "${!v}"); "; done
++CMD="$FWD$CMD"
+ python3 - "$CMD" <<'PYEOF' || { echo "pd_remote.sh: REFUSED (rm outside the allowlist; PD_ALLOW_RM=<path> overrides)" >&2; exit 2; }
+ import os, re, sys
+ cmd = sys.argv[1]; allow = [a for a in os.environ.get("PD_ALLOW_RM", "").split(":") if a]
+diff --git a/tools/dsv41/vision/testdata/perf_seeds.json b/tools/dsv41/vision/testdata/perf_seeds.json
+new file mode 100644
+index 0000000..96ec5df
+--- /dev/null
++++ b/tools/dsv41/vision/testdata/perf_seeds.json
+@@ -0,0 +1,3 @@
++{"note": "the seed bases of the generated images and texts of vl_perf.py / vl_stress.py (each request: base + its index; DESIGN 13.1 performance cases)",
++ "startup": 7000, "ttft": 10000, "ttft_history": 15000, "throughput": 20000, "mixed": 30000, "stress": 40000,
++ "text_controls": 60000, "mixed_questions": 100000}
+diff --git a/tools/dsv41/vision/vl_perf.py b/tools/dsv41/vision/vl_perf.py
+new file mode 100644
+index 0000000..d5ac8ae
+--- /dev/null
++++ b/tools/dsv41/vision/vl_perf.py
+@@ -0,0 +1,472 @@
++#!/usr/bin/env python3
++"""vl_perf.py: client-side image request timing through the balancer (decode node; stdlib, plus the reference
++tokenizer for the text controls).
++
++TTFT = from sending the request to the first SSE chunk whose delta.content or delta.reasoning_content is non-empty
++Images are seeded noise PNGs of three exact sizes (const.r_size_spec: large 1302x1302, medium
++1024x768, small 544x544); every image's bytes differ (cold images; seeds per mode below). Every request asks for its
++served prompt ids (return_input_ids_in_sglext), but the server returns its ids before pad_input_ids (every image
++position IMAGE_TOKEN_ID, no image identity) or none at all, so the image span and the shared prefix are
++measured on the reference encoder's ids of exactly the sent messages (served ids = reference ids: both encoders agree),
++rebuilt after the timed requests, image spans as markers keyed on the image sha256 (common
++setting). prefix_beyond_template_max: over every pair of the requests of one set, (their common prefix) - (the
++prefix all of them share = the chat template's head).
++
++  --startup --url URL --tag T   fresh_pd.sh (DSV41_VL=1) before FRESH_PD_READY: 1 untimed small-image request, then
++                                large / medium / small timed (seeds 7000 + i), rid vlstart-<T>-<i>; prints
++                                VL_STARTUP_UNTIMED <rid>, VL_STARTUP_TTFT <size> <seconds> <rid> and one
++                                VL_STARTUP_SHAPE <json> (max_tokens, stream, dims, image sha256s); any non-200 exits 1
++  --ttft                        (seeds 10000+): per size 20 (image, text control) pairs, alternating, concurrency 1,
++                                max_tokens 8; then the records: the same image again, and an 11th turn with 10 images
++                                in its history
++  --throughput                  (seeds 20000+): per size an image round and a text round of 300 s at concurrency
++                                16, max_tokens 64, ignore_eos; control i has the prompt token count of image request i
++  --mixed --results R           (seeds 30000+): with run_point_vision.sh's AgentX point: request i at t_s + 5 i
++                                from $R/client.started until $R/client.done, sizes a seeded permutation per triplet,
++                                image first then its own seeded question, max_tokens 64; $R/mixed_requests.jsonl
++Writes one result part per mode (client fields; log_scan.py adds span and seen-before fields from the job's logs).
++"""
++import argparse
++import base64
++import json
++import os
++import random
++import struct
++import sys
++import threading
++import time
++import zlib
++
++HERE = os.path.dirname(os.path.abspath(__file__))
++sys.path.insert(0, HERE)
++
++SIZES = {"large": (1302, 1302), "medium": (1024, 768), "small": (544, 544)}
++SEEDS = json.load(open(os.path.join(HERE, "testdata", "perf_seeds.json")))  # the frozen seed bases (manifest input)
++QUESTION = "Describe the main colors and any digits or text visible in this image in one short sentence please."
++MODEL = "deepseek-ai/DeepSeek-V4.1-Flash"
++VOCAB = 129280
++IMAGE_TOKEN_ID = 129264  # dsv41vl.IMAGE_TOKEN_ID: every image position of the tokenizer-side (served) ids
++
++
++def png(w: int, h: int, seed: int) -> bytes:
++    """A seeded noise RGB PNG (stdlib zlib; no Pillow on the client)."""
++    r = random.Random(seed)
++    raw = b"".join(b"\x00" + r.randbytes(3 * w) for _ in range(h))
++
++    def chunk(t, d):
++        return struct.pack(">I", len(d)) + t + d + struct.pack(">I", zlib.crc32(t + d) & 0xffffffff)
++    return (b"\x89PNG\r\n\x1a\n" + chunk(b"IHDR", struct.pack(">IIBBBBB", w, h, 8, 2, 0, 0, 0))
++            + chunk(b"IDAT", zlib.compress(raw, 1)) + chunk(b"IEND", b""))
++
++
++def chat_body(img, question, rid, max_tokens=8, stream=True, ignore_eos=False):
++    content = []
++    if img is not None:
++        content.append({"type": "image_url", "image_url": {"url": "data:image/png;base64," + base64.b64encode(img).decode()}})
++    content.append({"type": "text", "text": question})
++    b = {"model": MODEL, "rid": rid, "stream": stream, "max_tokens": max_tokens, "temperature": 0,
++         "chat_template_kwargs": {"thinking": False}, "return_input_ids_in_sglext": True,
++         "messages": [{"role": "user", "content": content}]}
++    if ignore_eos:
++        b["ignore_eos"] = True
++    return b
++
++
++def timed_chat(base, body, timeout=600.0):
++    from vlcommon import stream_chat
++    r = stream_chat(base, body, timeout=timeout)
++    r["text"] = r["content"]
++    return r
++
++
++def span_of(ids):
++    """(start, length) of the first run of image ids (IMAGE_TOKEN_ID, or sentinels >= vocab), or (None, 0)."""
++    if not ids:
++        return None, 0
++    img = lambda x: x == IMAGE_TOKEN_ID or x >= VOCAB  # noqa: E731
++    s = next((i for i, x in enumerate(ids) if img(x)), None)
++    if s is None:
++        return None, 0
++    e = s
++    while e < len(ids) and img(ids[e]):
++        e += 1
++    return s, e - s
++
++
++def ref_fill(recs):
++    """Each record's prompt ids by the reference encoder from what was sent (rec "seed" / "text"; the image bytes
++    regenerated and checked against the sent sha256), image span positions replaced by markers keyed on the image
++    sha256 (negative ints: compare unequal to every token id and between images); span start / length from the
++    reference layout. The served ids stay in "served_ids". -> {"served_ref_mismatch", "served_ids_missing",
++    "regen_mismatch"} (record fields, not judged)."""
++    import vltok
++    from vlcommon import data_url, sha256_bytes
++    out = {"served_ref_mismatch": 0, "served_ids_missing": 0, "regen_mismatch": 0}
++    for r in recs:
++        served = r.get("served_ids") or []
++        if r["kind"] == "img":
++            w, h = SIZES[r["size"]]
++            im = png(w, h, r["seed"])
++            if sha256_bytes(im) != r["image_sha256"]:
++                out["regen_mismatch"] += 1
++                r.update(ids=[], span_start=None, span_len=0)
++                continue
++            b = vltok.build([{"role": "user", "content": [{"type": "image_url", "image_url": {"url": data_url(im)}},
++                                                          {"type": "text", "text": r["text"]}]}])
++            ids, sp = list(b["ids"]), b["images"][0]
++            mk = int(r["image_sha256"][:13], 16) * 65536
++            raw = list(ids)
++            for k in range(sp["span_len"]):
++                ids[sp["start"] + k] = -1 - (mk + k)
++            r.update(ids=ids, span_start=sp["start"], span_len=sp["span_len"])
++        else:
++            raw = vltok.build([{"role": "user", "content": r["text"]}])["ids"]
++            r.update(ids=list(raw))
++        if not served:
++            out["served_ids_missing"] += 1
++        elif list(served) != list(raw):
++            out["served_ref_mismatch"] += 1
++    return out
++
++
++def prefix_beyond_template(id_lists):
++    ls = [list(x) for x in id_lists if x]
++    if len(ls) < 2:
++        return 0
++    common = ls[0]
++    for x in ls[1:]:
++        n = 0
++        while n < min(len(common), len(x)) and common[n] == x[n]:
++            n += 1
++        common = common[:n]
++    T = len(common)
++    best = 0
++    ls.sort()
++    for a, b in zip(ls, ls[1:]):
++        n = 0
++        while n < min(len(a), len(b)) and a[n] == b[n]:
++            n += 1
++        best = max(best, n - T)
++    return best
++
++
++def startup(url: str, tag: str) -> int:
++    from vlcommon import sha256_bytes
++    ok = True
++    plan = [("small", None), ("large", "large"), ("medium", "medium"), ("small", "small")]
++    shape = {"max_tokens": 8, "stream": True, "dims": {}, "image_sha256": {}, "untimed": [], "timed": []}
++    for i, (size, timed) in enumerate(plan):
++        rid = f"vlstart-{tag}-{i}"
++        w, h = SIZES[size]
++        im = png(w, h, SEEDS['startup'] + i)
++        r = timed_chat(url, chat_body(im, QUESTION, rid))
++        shape["image_sha256"][rid] = sha256_bytes(im)
++        if r["status"] != 200 or r["ttft"] is None:
++            print(f"VL_STARTUP_FAILED {rid} status {r['status']} {r['error']}", flush=True)
++            ok = False
++            continue
++        if timed is None:
++            print(f"VL_STARTUP_UNTIMED {rid}", flush=True)
++            shape["untimed"].append(rid)
++        else:
++            print(f"VL_STARTUP_TTFT {timed} {r['ttft']:.4f} {rid}", flush=True)
++            shape["timed"].append(rid)
++            shape["dims"][timed] = f"{w}x{h}"
++    print("VL_STARTUP_SHAPE " + json.dumps(shape), flush=True)
++    return 0 if ok else 1
++
++
++# ---------------------------------------------------------------- text controls ----------------------------------
++def control_text(n_tokens, seed, lead):
++    """A chat whose served prompt has exactly n_tokens ids (the reference encoder; checked against usage after).
++    lead: the vltok.lead_word index of this control (distinct within one prefix_beyond_template set)."""
++    import vltok
++    from make_images import seeded_words
++    head = vltok.build([{"role": "user", "content": "x"}])["ids"]
++    base = len(head) - len(vltok.text_ids("x"))
++    words = seeded_words(seed, n_tokens + 50)
++    lo, hi, best = 1, len(words), None
++    ws = [vltok.lead_word(lead)] + words.split()
++    while lo <= hi:
++        mid = (lo + hi) // 2
++        t = " ".join(ws[:mid])
++        n = len(vltok.build([{"role": "user", "content": t}])["ids"])
++        if n <= n_tokens:
++            best, lo = (t, n), mid + 1
++        else:
++            hi = mid - 1
++    t, n = best
++    pad = 0
++    while n < n_tokens and pad < 200:  # top up with one-token words
++        t += " a"
++        n = len(vltok.build([{"role": "user", "content": t}])["ids"])
++        pad += 1
++    return t, n
++
++
++def image_prompt_tokens(size):
++    """The served prompt length of [image of this size, QUESTION] (reference encoder; template + span + question)."""
++    import vltok
++    from vlcommon import data_url
++    w, h = SIZES[size]
++    r = vltok.build([{"role": "user", "content": [{"type": "image_url", "image_url": {"url": data_url(png(w, h, 1))}},
++                                                   {"type": "text", "text": QUESTION}]}])
++    return len(r["ids"])
++
++
++def rec_of(r, kind, size, img_sha=None, rid=None):
++    ids = r.get("input_ids") or []  # the served ids (replaced by the reference ids in ref_fill)
++    s, L = span_of(ids)
++    u = r.get("usage") or {}
++    ct = u.get("completion_tokens")
++    tpot = ((r["total"] - r["ttft"]) / (ct - 1)) if r.get("ttft") and ct and ct > 1 else None
++    return {"kind": kind, "size": size, "rid": rid, "status": r["status"], "ttft": r.get("ttft"), "total": r.get("total"),
++            "t_send": r.get("t_send"), "prompt_tokens": u.get("prompt_tokens"), "completion_tokens": ct, "tpot": tpot,
++            "image_sha256": img_sha, "span_start": s, "span_len": L, "ids": ids, "served_ids": ids,
++            "error": r.get("error")}
++
++
++def p50(v):
++    from vlcommon import pctl
++    return pctl(v, 50)
++
++
++def mode_ttft(url, log):
++    from vlcommon import job_id, sha256_bytes, write_part
++    import vltok
++    vltok.lead_word(0)  # the lead-word pool (about 15 s) before any timed request
++    sizes = {}
++    allrecs = []
++    for si, (size, (w, h)) in enumerate(SIZES.items()):
++        n_img = image_prompt_tokens(size)
++        img_recs, txt_recs = [], []
++        for i in range(20):
++            seed = SEEDS['ttft'] + 100 * si + i
++            im = png(w, h, seed)
++            r = timed_chat(url, chat_body(im, QUESTION, f"r2-{size}-{i}.{job_id()}"))
++            ri = rec_of(r, "img", size, sha256_bytes(im), f"r2-{size}-{i}.{job_id()}")
++            ri.update(seed=seed, text=QUESTION)
++            n_ctl = ri["prompt_tokens"] or n_img
++            t, _ = control_text(n_ctl, seed, 20 * si + i)
++            r2 = timed_chat(url, chat_body(None, t, f"r2t-{size}-{i}.{job_id()}"))
++            rt = rec_of(r2, "txt", size, None, f"r2t-{size}-{i}.{job_id()}")
++            rt.update(text=t)
++            img_recs.append(ri)
++            txt_recs.append(rt)
++        refck = ref_fill(img_recs + txt_recs)  # after the size's timed requests
++        for x in img_recs + txt_recs:
++            log.write(json.dumps({k: v for k, v in x.items() if k not in ("ids", "served_ids")}) + "\n")
++        allrecs += img_recs + txt_recs
++        sizes[size] = {"n_img": len(img_recs), "n_txt": len(txt_recs), "img_dims": f"{w}x{h}",
++                       "span_len_min": min(x["span_len"] for x in img_recs), "span_len_max": max(x["span_len"] for x in img_recs),
++                       "distinct_images": len({x["image_sha256"] for x in img_recs}),
++                       "pairs_tokens_equal": sum(1 for a, b in zip(img_recs, txt_recs) if a["prompt_tokens"] is not None
++                                                 and a["prompt_tokens"] == b["prompt_tokens"]),
++                       "img_p50_s": p50([x["ttft"] for x in img_recs]), "txt_p50_s": p50([x["ttft"] for x in txt_recs]),
++                       "img_rids": [x["rid"] for x in img_recs], "ref_check": refck}
++    # records: the same image again (cached), an 11th turn with 10 images of history
++    w, h = SIZES["large"]
++    im = png(w, h, SEEDS['ttft'])
++    rc = timed_chat(url, chat_body(im, QUESTION, f"r2c.{job_id()}"))
++    hist = []
++    for i in range(10):
++        hi = png(544, 544, SEEDS['ttft_history'] + i)
++        hist += [{"role": "user", "content": [{"type": "image_url", "image_url": {
++            "url": "data:image/png;base64," + base64.b64encode(hi).decode()}}, {"type": "text", "text": QUESTION}]},
++                 {"role": "assistant", "content": "A noise image."}]
++    b = chat_body(None, QUESTION, f"r2h.{job_id()}")
++    b["messages"] = hist + b["messages"]
++    rh = timed_chat(url, b)
++    f = {"sizes": sizes, "non200": sum(1 for x in allrecs if x["status"] != 200), "concurrency": 1, "alternating": True,
++         "stream": True, "max_tokens": 8, "prefix_beyond_template_max": prefix_beyond_template([x["ids"] for x in allrecs]),
++         "cached_image_ttft_s": rc.get("ttft"), "history10_ttft_s": rh.get("ttft"), "pd_jobs": [job_id()]}
++    write_part("R-2", "ttft", f)
++
++
++def run_round(url, make, seconds, conc):
++    """conc workers send make(i) back to back for `seconds`; -> records in completion order."""
++    recs, lock, idx = [], threading.Lock(), [0]
++    t_end = time.time() + seconds
++
++    def worker():
++        while time.time() < t_end:
++            with lock:
++                i = idx[0]
++                idx[0] += 1
++            body, meta = make(i)
++            r = timed_chat(url, body, timeout=1800)
++            rec = rec_of(r, meta["kind"], meta["size"], meta.get("sha"), body["rid"])
++            rec.update(i=i, **{k: meta[k] for k in ("seed", "text") if k in meta})
++            with lock:
++                recs.append(rec)
++    th = [threading.Thread(target=worker) for _ in range(conc)]
++    t0 = time.time()
++    for t in th:
++        t.start()
++    for t in th:
++        t.join()
++    return recs, time.time() - t0
++
++
++def round_stats(recs, dur):
++    ok = [r for r in recs if r["status"] == 200]
++    from vlcommon import pctl
++    return {"requests": len(recs), "errors": len(recs) - len(ok), "rps": len(ok) / dur,
++            "out_tok_s": sum(r["completion_tokens"] or 0 for r in ok) / dur,
++            "in_tok_s": sum(r["prompt_tokens"] or 0 for r in ok) / dur,
++            "ttft_p50_s": pctl([r["ttft"] for r in ok], 50), "ttft_p90_s": pctl([r["ttft"] for r in ok], 90),
++            "tpot_p50_ms": (pctl([r["tpot"] for r in ok if r["tpot"]], 50) or 0) * 1000,
++            "ctok_ne64": sum(1 for r in ok if r["completion_tokens"] != 64),
++            "prefix_beyond_template_max": prefix_beyond_template([r["ids"] for r in recs]), "duration_s": dur}
++
++
++def mode_throughput(url, log):
++    from vlcommon import job_id, sha256_bytes, write_part
++    import vltok
++    vltok.lead_word(0)  # the lead-word pool (about 15 s) before the timed rounds, not in 16 workers at once
++    sizes = {}
++    for si, (size, (w, h)) in enumerate(SIZES.items()):
++        n_img = image_prompt_tokens(size)
++        imgs = {}
++
++        def mk_img(i):
++            seed = SEEDS['throughput'] + 10000 * si + i
++            im = png(w, h, seed)
++            imgs[i] = sha256_bytes(im)
++            return chat_body(im, QUESTION + f" (request {i})", f"r3-{size}-{i}.{job_id()}", 64, True, True), \
++                {"kind": "img", "size": size, "sha": imgs[i], "seed": seed, "text": QUESTION + f" (request {i})"}
++        ri, di = run_round(url, mk_img, 300, 16)
++        ptoks = {r["i"]: r["prompt_tokens"] or n_img for r in ri}
++        ctl = {}
++
++        def mk_txt(i):
++            if i not in ctl:
++                ctl[i] = control_text(ptoks.get(i, n_img), SEEDS['text_controls'] + 1000 * si + i, i)[0]
++            return chat_body(None, ctl[i], f"r3t-{size}-{i}.{job_id()}", 64, True, True), \
++                {"kind": "txt", "size": size, "text": ctl[i]}
++        rt, dt = run_round(url, mk_txt, 300, 16)
++        refck = ref_fill(ri + rt)  # after both timed rounds of the size
++        for x in ri + rt:
++            log.write(json.dumps({k: v for k, v in x.items() if k not in ("ids", "served_ids")}) + "\n")
++        a, b = {r["i"]: r for r in ri}, {r["i"]: r for r in rt}
++        both = sorted(set(a) & set(b))
++        si_ = round_stats(ri, di)
++        si_.update(img_dims=f"{w}x{h}", span_len_min=min(r["span_len"] for r in ri), span_len_max=max(r["span_len"] for r in ri),
++                   distinct_images=len({r["image_sha256"] for r in ri}), rids=[r["rid"] for r in ri])
++        sizes[size] = {"img": si_, "txt": round_stats(rt, dt), "duration_s": 300, "concurrency": 16, "max_tokens": 64,
++                       "ignore_eos": True, "thinking": False, "temperature": 0,
++                       "pair_token_mismatch": sum(1 for i in both if a[i]["prompt_tokens"] != b[i]["prompt_tokens"]),
++                       "pairs": len(both), "ref_check": refck}
++    write_part("R-3", "throughput", {"sizes": sizes, "pd_jobs": [job_id()]})
++
++
++def mode_mixed(url, R, log):
++    from vlcommon import job_id, sha256_bytes, write_part
++    while not os.path.exists(os.path.join(R, "client.started")):
++        time.sleep(0.2)
++    rnd = random.Random(0)
++    recs, th, lock = [], [], threading.Lock()
++    t_s = None
++    i = 0
++    from make_images import seeded_words
++    while not os.path.exists(os.path.join(R, "client.done")):
++        if i % 3 == 0:
++            perm = list(SIZES)
++            rnd.shuffle(perm)
++        size = perm[i % 3]
++        now = time.time()
++        if t_s is None:
++            t_s = now
++        due = t_s + 5 * i
++        if now < due:
++            time.sleep(min(0.05, due - now))
++            continue
++        w, h = SIZES[size]
++        im = png(w, h, SEEDS['mixed'] + i)
++        q = "In one sentence: " + seeded_words(SEEDS['mixed_questions'] + i, 12) + "?"
++        body = chat_body(im, q, f"r4-{i}.{job_id()}", 64, True)
++        meta = {"i": i, "t_plan": due, "size": size, "dims": f"{w}x{h}", "sha": sha256_bytes(im),
++                "seed": SEEDS['mixed'] + i, "text": q}
++
++        def go(body=body, meta=meta):
++            r = timed_chat(url, body, timeout=1800)
++            rec = rec_of(r, "img", meta["size"], meta["sha"], body["rid"])
++            rec.update(i=meta["i"], t_plan=meta["t_plan"], dims=meta["dims"], stream=body["stream"], seed=meta["seed"],
++                       text=meta["text"],
++                       temperature=body["temperature"], thinking=body["chat_template_kwargs"]["thinking"])
++            import hashlib
++            with lock:
++                recs.append(rec)
++        t = threading.Thread(target=go)
++        t.start()
++        th.append(t)
++        i += 1
++    for t in th:
++        t.join()
++    started = float(open(os.path.join(R, "client.started")).read().strip() or 0)
++    done = float(open(os.path.join(R, "client.done")).read().strip() or 0)
++    recs.sort(key=lambda r: r["i"])
++    refck = ref_fill(recs)  # after the AgentX point (client.done)
++    import hashlib
++    for r in recs:  # the sha256 of the reference prompt ids, image spans as their markers
++        r["prompt_ids_sha256"] = hashlib.sha256(json.dumps(r["ids"]).encode()).hexdigest() if r["ids"] else None
++    with open(os.path.join(R, "mixed_requests.jsonl"), "w") as f:
++        for r in recs:
++            f.write(json.dumps({k: v for k, v in r.items() if k not in ("ids", "served_ids")}) + "\n")
++    by = {}
++    for s in SIZES:
++        rs = [r for r in recs if r["size"] == s]
++        dims = {r["dims"] for r in rs}
++        by[s] = {"count": len(rs), "img_dims": dims.pop() if len(dims) == 1 else "mixed",
++                 "span_len_min": min((r["span_len"] for r in rs), default=None),
++                 "span_len_max": max((r["span_len"] for r in rs), default=None)}
++    trip = [recs[k:k + 3] for k in range(0, len(recs) - len(recs) % 3, 3)]
++    head = None
++    ids = [r["ids"] for r in recs if r["ids"]]
++    if ids:
++        head = len(os.path.commonprefix(ids)) if len(ids) > 1 else 0
++    mixed = {"seed": 0, "max_tokens": 64, "requests": len(recs), "by_size": by,
++             "triplet_violations": sum(1 for t in trip if sorted(r["size"] for r in t) != sorted(SIZES)),
++             "non_stream": sum(1 for r in recs if not r["stream"]),
++             "temperature_nonzero": sum(1 for r in recs if r["temperature"] != 0),
++             "thinking_on": sum(1 for r in recs if r["thinking"]), "distinct_images": len({r["image_sha256"] for r in recs}),
++             "sched_dev_max_s": max((abs(r["t_send"] - r["t_plan"]) for r in recs), default=None),
++             "first_after_started_s": (recs[0]["t_send"] - started) if recs else None,
++             "last_minus_done_s": (recs[-1]["t_send"] - done) if recs else None,
++             "prefix_beyond_template_max": prefix_beyond_template(ids),
++             "img_not_first": sum(1 for r in recs if r["span_start"] is None or r["span_start"] != head),
++             "template_prefix_len": head, "errors": sum(1 for r in recs if r["status"] != 200),
++             "ttft_p50_s": p50([r["ttft"] for r in recs if r["status"] == 200]), "rids": [r["rid"] for r in recs],
++             "ref_check": refck}
++    write_part("R-4", "mixed", {"mixed": mixed})
++
++
++def main():
++    ap = argparse.ArgumentParser()
++    ap.add_argument("--startup", action="store_true")
++    ap.add_argument("--ttft", action="store_true")
++    ap.add_argument("--throughput", action="store_true")
++    ap.add_argument("--mixed", action="store_true")
++    ap.add_argument("--results")
++    ap.add_argument("--url", default="http://127.0.0.1:8000")
++    ap.add_argument("--tag", default="x")
++    a = ap.parse_args()
++    if a.startup:
++        return startup(a.url, a.tag)
++    from vlcommon import item_dir, job_id
++    if a.ttft:
++        with open(os.path.join(item_dir("R-2"), f"requests_{job_id()}.jsonl"), "a") as log:
++            mode_ttft(a.url, log)
++        return 0
++    if a.throughput:
++        with open(os.path.join(item_dir("R-3"), f"requests_{job_id()}.jsonl"), "a") as log:
++            mode_throughput(a.url, log)
++        return 0
++    if a.mixed:
++        mode_mixed(a.url, a.results, None)
++        return 0
++    ap.error("a mode is required (--startup | --ttft | --throughput | --mixed)")
++
++
++if __name__ == "__main__":
++    sys.exit(main())
+diff --git a/tools/dsv41/vision/vl_tokcheck.py b/tools/dsv41/vision/vl_tokcheck.py
+new file mode 100644
+index 0000000..d4ec23b
+--- /dev/null
++++ b/tools/dsv41/vision/vl_tokcheck.py
+@@ -0,0 +1,103 @@
++#!/usr/bin/env python3
++"""vl_tokcheck.py --digest: the two nodes' tokenizer preprocessing must agree.
++
++Runs, on CPU in the node venv, the functions the served DeepseekV41ImageProcessor runs on the PIL backend
++(sgl:multimodal/processors/deepseek_v41.py: load_image -> patchify_image -> image_token_types -> MultimodalDataItem
++-> set_pad_value) over a fixed synthetic image set (PNG / JPEG, the three R sizes, extreme aspect ratios, below the
++minimum pixels, gray, palette, RGBA), and prints one line
++    VL_TOKCHECK <sha256 over: per image (expanded span length, offsets, grid, token types, identity hash, the 4 pad
++                 sentinels, sha256 of the patches); the sha256 of the SGLang and plugin source files involved;
++                 Pillow / torch / numpy versions>
++fresh_pd.sh compares the two nodes' lines and stops with FRESH_PD_FAILED tokcheck when they differ.
++--json: also the per-image records (for the evidence).
++"""
++import argparse
++import hashlib
++import io
++import json
++import os
++import random
++import sys
++
++
++def images():
++    """[(id, bytes)] deterministic (Pillow encoders; the digest also records the Pillow version)."""
++    from PIL import Image
++    out = []
++
++    def noise(w, h, seed, mode="RGB"):
++        r = random.Random(seed)
++        nb = {"RGB": 3, "RGBA": 4, "L": 1}[mode]
++        return Image.frombytes(mode, (w, h), r.randbytes(w * h * nb))
++
++    def enc(im, fmt, **kw):
++        b = io.BytesIO()
++        im.save(b, format=fmt, **kw)
++        return b.getvalue()
++    out.append(("sq1302_png", enc(noise(1302, 1302, 1), "PNG")))
++    out.append(("r1024x768_jpg", enc(noise(1024, 768, 2), "JPEG", quality=90)))
++    out.append(("sq544_png", enc(noise(544, 544, 3), "PNG")))
++    out.append(("wide3000x200_png", enc(noise(3000, 200, 4), "PNG")))
++    out.append(("tall200x3000_jpg", enc(noise(200, 3000, 5), "JPEG", quality=85)))
++    out.append(("tiny64_png", enc(noise(64, 64, 6), "PNG")))
++    out.append(("gray_png", enc(noise(640, 480, 7, "L"), "PNG")))
++    out.append(("rgba_png", enc(noise(500, 700, 8, "RGBA"), "PNG")))
++    out.append(("palette_png", enc(noise(400, 300, 9).convert("P", palette=Image.ADAPTIVE), "PNG")))
++    return out
++
++
++def vision_args():
++    md = os.environ.get("MODEL_DIR", "")
++    cfg = json.load(open(os.path.join(md, "config.json")))
++    from types import SimpleNamespace
++    from sglang.srt.configs.deepseek_v41 import normalize_deepseek_v41_config  # the service's flat vision_* fields
++    return SimpleNamespace(**normalize_deepseek_v41_config(cfg))
++
++
++def main():
++    ap = argparse.ArgumentParser()
++    ap.add_argument("--digest", action="store_true")
++    ap.add_argument("--json", help="write the per-image records here")
++    a = ap.parse_args()
++    import numpy as np
++    import PIL
++    import torch
++    import sglang.srt.managers.schedule_batch as SB
++    import sglang.srt.multimodal.deepseek_v41_image_processing as IP
++    import sglang.srt.multimodal.processors.deepseek_v41 as PROC
++    from sglang.srt.utils.common import load_image
++    args = vision_args()
++    h = hashlib.sha256()
++    recs = []
++    for iid, b in images():
++        img = load_image(b)
++        img = img[0] if isinstance(img, tuple) else img
++        patches, n_vit_h, n_vit_w, lh, lw = IP.patchify_image(img, args)
++        types = IP.image_token_types(lh, lw)
++        L = int(types.numel())
++        item = SB.MultimodalDataItem(modality=SB.Modality.IMAGE, feature=patches, offsets=[(0, L - 1)],
++                                     model_specific_data={"n_vit_h": n_vit_h, "n_vit_w": n_vit_w})
++        item.set_pad_value()
++        ps = hashlib.sha256(patches.contiguous().view(torch.int16).numpy().tobytes()).hexdigest()
++        r = {"id": iid, "bytes_sha256": hashlib.sha256(b).hexdigest(), "n_vit_h": int(n_vit_h),
++             "n_vit_w": int(n_vit_w), "n_llm_h": int(lh), "n_llm_w": int(lw), "span_len": L,
++             "types_sha256": hashlib.sha256(types.numpy().astype(np.int8).tobytes()).hexdigest(),
++             "hash": int(item.hash), "pad_values": [int(x) for x in item.padding_values()], "patches_sha256": ps,
++             "patches_dtype": str(patches.dtype), "patches_shape": list(patches.shape)}
++        recs.append(r)
++        h.update(json.dumps(r, sort_keys=True).encode())
++    srcs = {}
++    for m in (IP, PROC, SB, sys.modules[load_image.__module__]):
++        p = m.__file__
++        srcs[os.path.basename(p)] = hashlib.sha256(open(p, "rb").read()).hexdigest()
++    vers = {"pillow": PIL.__version__, "torch": torch.__version__, "numpy": np.__version__}
++    h.update(json.dumps({"src": srcs, "versions": vers}, sort_keys=True).encode())
++    d = h.hexdigest()
++    if a.json:
++        json.dump({"digest": d, "images": recs, "sources": srcs, "versions": vers}, open(a.json, "w"), indent=1)
++    print(f"VL_TOKCHECK {d}")
++    return 0
++
++
++if __name__ == "__main__":
++    sys.exit(main())
+diff --git a/tools/dsv41/vision/vlcommon.py b/tools/dsv41/vision/vlcommon.py
+new file mode 100644
+index 0000000..1eeb10f
+--- /dev/null
++++ b/tools/dsv41/vision/vlcommon.py
+@@ -0,0 +1,316 @@
++#!/usr/bin/env python3
++"""vlcommon.py: shared pieces of the vision evidence scripts (stdlib only at import).
++
++Evidence parts. A script never writes an item's evidence.json itself: it writes a part
++  <results root>/<item>/parts/<name>.json = {"item", "name", "job_id", "utc", "host", "fields": {...}}
++whose "fields" are evidence paths of that item (the YAML's field names). ev_assemble.py merges an item's parts into
++<WORK>/results/P2/<item>/evidence.json and sets job_ids from the parts' job ids. The results root is DSV41_VRESULTS,
++else /mnt/nvme/dsv41_vision/results on a node, else <WORK>/results/P2 (control machine). The job id is DSV41_VJOB
++(vjob.sh exports it to every process of a job); a part written outside a job carries job_id null and is never
++assembled.
++"""
++import base64
++import hashlib
++import http.client
++import json
++import os
++import socket
++import sys
++import time
++from urllib.parse import urlparse
++
++HERE = os.path.dirname(os.path.abspath(__file__))
++REPO = os.path.abspath(os.path.join(HERE, "..", "..", ".."))
++WORK = os.environ.get("WORK", os.getcwd())
++NODE_ROOT = "/mnt/nvme/dsv41_vision"
++NODE_RES = NODE_ROOT + "/results"
++TESTDATA = os.environ.get("DSV41_TESTDATA") or NODE_ROOT + "/testdata"
++CASES = os.path.join(HERE, "testdata", "cases.json")
++MODEL = "deepseek-ai/DeepSeek-V4.1-Flash"
++BAL = os.environ.get("DSV41_VL_BAL", "http://127.0.0.1:8000")  # the balancer (clients run on the decode node)
++
++
++def job_id():
++    return os.environ.get("DSV41_VJOB") or None
++
++
++def results_root():
++    if os.environ.get("DSV41_VRESULTS"):
++        return os.environ["DSV41_VRESULTS"]
++    if os.path.isdir(NODE_ROOT):
++        return NODE_RES
++    return (os.environ.get("DSV41_CTL_RESULTS") or os.path.join(WORK, "results", "P2"))
++
++
++def item_dir(item, *sub):
++    d = os.path.join(results_root(), item, *sub)
++    os.makedirs(d, exist_ok=True)
++    return d
++
++
++def write_part(item, name, fields):
++    """One evidence part (see the module doc). Returns its path."""
++    p = os.path.join(item_dir(item, "parts"), f"{name}.json")
++    rec = {"item": item, "name": name, "job_id": job_id(), "utc": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime()),
++           "host": socket.gethostname(), "fields": fields}
++    tmp = p + ".tmp"
++    with open(tmp, "w") as f:
++        json.dump(rec, f, indent=1, default=_json_default, ensure_ascii=False)
++    os.replace(tmp, p)
++    print(f"EVIDENCE_PART {item} {name} job {rec['job_id']} -> {p}", flush=True)
++    return p
++
++
++def _json_default(o):
++    try:
++        import numpy as np
++        if isinstance(o, np.integer):
++            return int(o)
++        if isinstance(o, np.floating):
++            return float(o)
++        if isinstance(o, np.bool_):
++            return bool(o)
++        if isinstance(o, np.ndarray):
++            return o.tolist()
++    except ImportError:
++        pass
++    if isinstance(o, (set, tuple)):
++        return sorted(o) if isinstance(o, set) else list(o)
++    return str(o)
++
++
++def sha256_bytes(b):
++    return hashlib.sha256(b).hexdigest()
++
++
++def sha256_file(p):
++    h = hashlib.sha256()
++    with open(p, "rb") as f:
++        for blk in iter(lambda: f.read(1 << 20), b""):
++            h.update(blk)
++    return h.hexdigest()
++
++
++def sha256_ids(ids):
++    """sha256 of a token id sequence (int64 little-endian), the form every *_sha / ids_sha field uses."""
++    import struct
++    return hashlib.sha256(struct.pack("<%dq" % len(ids), *[int(x) for x in ids])).hexdigest()
++
++
++def load_cases():
++    return json.load(open(CASES))
++
++
++def case(cid):
++    c = load_cases()["cases"]
++    if cid not in c:
++        raise KeyError(f"cases.json has no case {cid}")
++    return c[cid]
++
++
++def testdata_path(rel):
++    """A cases.json image path: 'repo:<rel>' (committed under tools/dsv41/vision/testdata) or 'td:<rel>' (generated on
++    the node into DSV41_TESTDATA by make_images.py; only its sha256 is committed)."""
++    kind, _, r = rel.partition(":")
++    if kind == "repo":
++        return os.path.join(HERE, "testdata", r)
++    if kind == "td":
++        return os.path.join(TESTDATA, r)
++    raise ValueError(rel)
++
++
++def image_bytes(rel, want_sha=None):
++    b = open(testdata_path(rel), "rb").read()
++    if want_sha is not None and sha256_bytes(b) != want_sha:
++        raise RuntimeError(f"image {rel}: sha256 {sha256_bytes(b)[:12]} != cases.json {want_sha[:12]}")
++    return b
++
++
++def magic_subtype(b):
++    if b[:8] == b"\x89PNG\r\n\x1a\n":
++        return "png"
++    if b[:3] == b"\xff\xd8\xff":
++        return "jpeg"
++    if b[:6] in (b"GIF87a", b"GIF89a"):
++        return "gif"
++    if b[:4] == b"RIFF" and b[8:12] == b"WEBP":
++        return "webp"
++    return "octet-stream"
++
++
++def data_url(b):
++    return f"data:image/{magic_subtype(b)};base64," + base64.b64encode(b).decode()
++
++
++def img_dims(b):
++    """(w, h) from the PNG / JPEG header (stdlib)."""
++    import struct
++    if b[:8] == b"\x89PNG\r\n\x1a\n":
++        return struct.unpack(">II", b[16:24])
++    if b[:2] == b"\xff\xd8":
++        i = 2
++        while i < len(b) - 9:
++            if b[i] != 0xFF:
++                i += 1
++                continue
++            m = b[i + 1]
++            if m in (0xC0, 0xC1, 0xC2):
++                h, w = struct.unpack(">HH", b[i + 5:i + 9])
++                return w, h
++            i += 2 + struct.unpack(">H", b[i + 2:i + 4])[0]
++    raise ValueError("unknown image header")
++
++
++# ---------------------------------------------------------------- HTTP (clients on the decode node) ---------------
++def http_json(base, path, body=None, method="POST", timeout=1800.0, headers=None, raw=None):
++    """-> {"status", "json" (or None), "text", "elapsed"}; never raises on HTTP errors."""
++    u = urlparse(base)
++    c = http.client.HTTPConnection(u.hostname, u.port or 80, timeout=timeout)
++    data = raw if raw is not None else (json.dumps(body).encode() if body is not None else None)
++    h = {"Content-Type": "application/json"}
++    h.update(headers or {})
++    t0 = time.perf_counter()
++    try:
++        c.request(method, path, body=data, headers=h)
++        r = c.getresponse()
++        txt = r.read().decode(errors="replace")
++        out = {"status": r.status, "text": txt, "json": None, "elapsed": time.perf_counter() - t0}
++        try:
++            out["json"] = json.loads(txt)
++        except ValueError:
++            pass
++        return out
++    except (OSError, http.client.HTTPException) as e:
++        return {"status": -1, "text": f"{type(e).__name__}: {e}", "json": None, "elapsed": time.perf_counter() - t0}
++    finally:
++        c.close()
++
++
++def stream_chat(base, body, timeout=1800.0, on_first=None):
++    """POST /v1/chat/completions with stream=true -> {"status", "ttft", "total", "content", "reasoning",
++    "tool_calls", "finish_reason", "usage", "error"}. TTFT: to the first SSE chunk with a non-empty delta.content or
++    delta.reasoning_content."""
++    u = urlparse(base)
++    c = http.client.HTTPConnection(u.hostname, u.port or 80, timeout=timeout)
++    data = json.dumps(dict(body, stream=True, stream_options={"include_usage": True})).encode()
++    out = {"status": None, "ttft": None, "content": "", "reasoning": "", "tool_calls": [], "finish_reason": None,
++           "usage": None, "error": None, "t_send": time.time(), "input_ids": None, "t_first": None}
++    t0 = time.perf_counter()
++    try:
++        c.request("POST", "/v1/chat/completions", body=data, headers={"Content-Type": "application/json"})
++        r = c.getresponse()
++        out["status"] = r.status
++        if r.status != 200:
++            out["error"] = r.read()[:2000].decode(errors="replace")
++            return out
++        while True:
++            line = r.readline()
++            if not line:
++                break
++            line = line.strip()
++            if not line.startswith(b"data:"):
++                continue
++            p = line[5:].strip()
++            if p == b"[DONE]":
++                break
++            try:
++                ev = json.loads(p)
++            except ValueError:
++                continue
++            if ev.get("usage"):
++                out["usage"] = ev["usage"]
++            if isinstance(ev.get("sglext"), dict) and ev["sglext"].get("input_ids") is not None:
++                out["input_ids"] = ev["sglext"]["input_ids"]  # return_input_ids_in_sglext: the served prompt ids
++            for ch in ev.get("choices") or []:
++                d = ch.get("delta") or {}
++                piece = (d.get("content") or "") + (d.get("reasoning_content") or "")
++                if piece and out["ttft"] is None:
++                    out["ttft"] = time.perf_counter() - t0
++                    out["t_first"] = time.time()
++                    if on_first:
++                        on_first()
++                out["content"] += d.get("content") or ""
++                out["reasoning"] += d.get("reasoning_content") or ""
++                for tc in d.get("tool_calls") or []:
++                    out["tool_calls"].append(tc)
++                if ch.get("finish_reason"):
++                    out["finish_reason"] = ch["finish_reason"]
++    except (OSError, http.client.HTTPException) as e:
++        out["status"] = out["status"] or -1
++        out["error"] = f"{type(e).__name__}: {e}"
++    finally:
++        out["total"] = time.perf_counter() - t0
++        c.close()
++    return out
++
++
++def chat_messages(parts, system=None, history=None):
++    """parts: list of ("text", str) / ("image", bytes) / ("image_url", url) in order -> one user message (OpenAI)."""
++    content = []
++    for kind, v in parts:
++        if kind == "text":
++            content.append({"type": "text", "text": v})
++        elif kind == "image":
++            content.append({"type": "image_url", "image_url": {"url": data_url(v)}})
++        elif kind == "image_url":
++            content.append({"type": "image_url", "image_url": {"url": v}})
++        else:
++            raise ValueError(kind)
++    msgs = ([{"role": "system", "content": system}] if system else []) + list(history or [])
++    return msgs + [{"role": "user", "content": content}]
++
++
++def chat_body(messages, rid=None, max_tokens=64, thinking=False, temperature=0, tools=None, **kw):
++    b = {"model": MODEL, "messages": messages, "max_tokens": max_tokens, "temperature": temperature,
++         "chat_template_kwargs": {"thinking": bool(thinking)}}
++    if rid:
++        b["rid"] = rid
++    if tools:
++        b["tools"] = tools
++    b.update(kw)
++    return b
++
++
++def chat(base, body, timeout=1800.0):
++    """Non-streaming chat -> {"status", "content", "reasoning", "tool_calls", "finish_reason", "usage", "text"}."""
++    r = http_json(base, "/v1/chat/completions", dict(body, stream=False), timeout=timeout)
++    out = {"status": r["status"], "content": None, "reasoning": None, "tool_calls": None, "finish_reason": None,
++           "usage": None, "text": r["text"][:4000], "elapsed": r["elapsed"]}
++    j = r["json"] or {}
++    ch = (j.get("choices") or [{}])[0]
++    m = ch.get("message") or {}
++    out.update(content=m.get("content") or "", reasoning=m.get("reasoning_content") or "",
++               tool_calls=m.get("tool_calls") or [], finish_reason=ch.get("finish_reason"), usage=j.get("usage"),
++               prompt_ids=(j.get("sglext") or {}).get("input_ids") if isinstance(j.get("sglext"), dict) else None)
++    return out
++
++
++def error_text(r):
++    j = r.get("json") or {}
++    if isinstance(j, dict):
++        e = j.get("error") or j.get("message") or j.get("detail")
++        if isinstance(e, dict):
++            e = e.get("message") or json.dumps(e)
++        if e:
++            return str(e)
++    return r.get("text") or ""
++
++
++INTERNAL_ADDR_RE = (r"\b(10\.\d+\.\d+\.\d+|172\.(1[6-9]|2\d|3[01])\.\d+\.\d+|192\.168\.\d+\.\d+|169\.254\.\d+\.\d+|"
++                    r"127\.\d+\.\d+\.\d+|100\.(6[4-9]|[7-9]\d|1[01]\d|12[0-7])\.\d+\.\d+|fd00:ec2|fe80:|fc00:)")
++
++
++def pctl(vals, q):
++    """Percentile by linear interpolation (numpy's default), q in [0, 100]; None for an empty list."""
++    v = sorted(float(x) for x in vals if x is not None)
++    if not v:
++        return None
++    k = (len(v) - 1) * q / 100.0
++    f = int(k)
++    c = min(f + 1, len(v) - 1)
++    return v[f] + (v[c] - v[f]) * (k - f)
++
++
++def die(msg):
++    print(msg, file=sys.stderr, flush=True)
++    sys.exit(2)

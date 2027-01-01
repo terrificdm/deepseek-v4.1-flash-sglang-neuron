@@ -1,0 +1,1176 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: terrificdm <62762145+terrificdm@users.noreply.github.com>
+Date: Fri, 1 Jan 2027 04:00:00 +0000
+Subject: [PATCH 4/6] balancer: request-body limit, image URL download,
+ /v1/messages and /v1/responses
+
+- A request-body limit (192 MiB by default) on the balancer, and on the
+  nodes with DSV41_VL=1.
+- With DSV41_BAL_FETCH_IMAGES=1 the balancer downloads http(s) image URLs
+  once (public addresses only) and sends the images inline, so neither node
+  fetches anything.
+- Anthropic's /v1/messages (and /v1/messages/count_tokens) and OpenAI's
+  /v1/responses go to the nodes' own SGLang handlers, like chat, with the
+  event, error and retry rules of each protocol; a retrieval or cancel of a
+  stored response gets the 400 of a server without a response store; an
+  image in a place where SGLang would drop it gets a 400.
+- Error answers on these routes name a server by its role, never by its
+  address, and carry no source locations.
+---
+ sglang_neuron/disaggregation/balancer.py   | 251 ++++++++++++--
+ sglang_neuron/disaggregation/body_limit.py |  65 ++++
+ sglang_neuron/disaggregation/protocols.py  | 272 +++++++++++++++
+ sglang_neuron/disaggregation/vl_fetch.py   | 364 +++++++++++++++++++++
+ 4 files changed, 917 insertions(+), 35 deletions(-)
+ create mode 100644 sglang_neuron/disaggregation/body_limit.py
+ create mode 100644 sglang_neuron/disaggregation/protocols.py
+ create mode 100644 sglang_neuron/disaggregation/vl_fetch.py
+
+diff --git a/sglang_neuron/disaggregation/balancer.py b/sglang_neuron/disaggregation/balancer.py
+index 72af2fe..9d2999e 100644
+--- a/sglang_neuron/disaggregation/balancer.py
++++ b/sglang_neuron/disaggregation/balancer.py
+@@ -35,6 +35,12 @@ the streams in flight. The client's session headers go on to both halves unchang
+ every server the balancer asks on its behalf, so servers started with SGLang's ``--api-key`` check the client's own
+ key; the balancer checks none. ``--trace-file PATH`` appends one JSON line per run of each request.
+ 
++Anthropic's ``/v1/messages`` and OpenAI's ``/v1/responses`` go to the nodes' own SGLang handlers like chat, under the
++rules of their protocol (protocols.py): the events a stream's first event lies past, the error events and their status,
++a node's HTTP error passed on as the node gave it, the balancer's own errors in the protocol's format and without a
++server's address, and a 400 for an image SGLang would drop. ``/v1/messages/count_tokens`` goes to the first decode
++server; ``GET /v1/responses/{id}`` and its cancel are answered here with the 400 a PD server gives (no response store).
++
+     python -m sglang_neuron.disaggregation.balancer --prefill http://P:30000 --decode http://D:30000
+ """
+ 
+@@ -47,6 +53,7 @@ import gc
+ import ipaddress
+ import json
+ import logging
++import os
+ import random
+ from dataclasses import dataclass, field
+ from time import perf_counter, time_ns
+@@ -59,7 +66,7 @@ import uvicorn
+ from fastapi import FastAPI, HTTPException, Request
+ from fastapi.responses import JSONResponse, Response, StreamingResponse
+ 
+-from sglang_neuron.disaggregation import sse
++from sglang_neuron.disaggregation import protocols, sse
+ 
+ try:
+     import orjson
+@@ -173,23 +180,37 @@ class Backends:
+ class _Failure:
+     """A failure before the client got a byte of the answer: its source (a half, or the balancer for a request it
+     refused), the HTTP status to answer with (502 for a broken connection), the error, and whether a second run of the
+-    request can mend it."""
++    request can mend it. A half's HTTP error also keeps the body and Content-Type it answered with, and an exception
++    its class's name, which the routes of protocols.MESSAGES and RESPONSES answer with (_failure_response)."""
+     source: str
+     status: int
+     error: str
+     retryable: bool
++    body: Optional[bytes] = None
++    media: Optional[str] = None
++    kind: Optional[str] = None
+ 
+     @classmethod
+     def of_exception(cls, source: str, error: BaseException) -> "_Failure":
+         # aiohttp's errors are the connection's and worth a retry; a timeout (asyncio's, which aiohttp's subclasses)
+         # means the request's own budget is spent, and any other exception is not the server's
+         retryable = isinstance(error, aiohttp.ClientError) and not isinstance(error, asyncio.TimeoutError)
+-        return cls(source, 502, f"{type(error).__name__}: {error}", retryable)
++        return cls(source, 502, f"{type(error).__name__}: {error}", retryable, kind=type(error).__name__)
++
++    @classmethod
++    def of_event(cls, source: str, error: str, status: Optional[int], retryable: Optional[bool] = None) -> "_Failure":
++        """The failure a stream's event reports, with the status it names (the protocol's failure); a 4xx is not
++        retried, unless the protocol says otherwise."""
++        if retryable is None:
++            retryable = status is None or not 400 <= status < 500
++        return cls(source, status or 502, error, retryable)
+ 
+     @classmethod
+-    def of_event(cls, source: str, error: str, status: Optional[int]) -> "_Failure":
+-        """The failure a stream's event reports, with the status it names (sse.stream_failure)."""
+-        return cls(source, status or 502, error, status is None or not 400 <= status < 500)
++    async def of_answer(cls, source: str, response: aiohttp.ClientResponse) -> "_Failure":
++        """A half's answer that is not 200; a 5xx may be mended by a second run."""
++        body = await response.read()
++        return cls(source, response.status, body.decode(errors="replace"), response.status >= 500, body,
++                   response.headers.get("Content-Type"))
+ 
+     def answer(self) -> dict:
+         return {"error": self.error, "source": self.source}
+@@ -213,7 +234,8 @@ class _Request:
+     """A client request: its parsed body, the headers both halves carry, and its trace origin (None without
+     --trace-file). It runs as one _Attempt, and as a second one after a failure that may_retry allows."""
+ 
+-    def __init__(self, raw: bytes, headers, endpoint: str, origin: Optional[_Origin]):
++    def __init__(self, raw: bytes, headers, endpoint: str, origin: Optional[_Origin],
++                 protocol: protocols.Protocol = protocols.DEFAULT):
+         session = {name: value for name in SESSION_HEADERS if (value := headers.get(name))}
+         try:
+             body = _loads(raw)
+@@ -226,14 +248,16 @@ class _Request:
+             raise HTTPException(400, "the request body is not a JSON object")
+         _single_prompt(body)
+         self.body, self.endpoint, self.streamed = body, endpoint, bool(body.get("stream"))
++        self.protocol = protocol
+         self.auth = _authorization(headers)
+         self.headers = {"Content-Type": "application/json", **session, **self.auth}
+         self.retried = False
+         self.origin = origin
+ 
+     def may_retry(self, failure: _Failure) -> bool:
+-        # a request that names its own rid runs once (see the module docstring)
+-        return failure.retryable and not self.retried and backends.retry and self.body.get("rid") is None
++        # a request that names its own rid (or the protocol's other id field) runs once (see the module docstring)
++        return (failure.retryable and not self.retried and backends.retry
++                and all(self.body.get(key) is None for key in self.protocol.rid_keys))
+ 
+     async def retry(self, attempt: "_Attempt", failure: _Failure) -> "_Attempt":
+         """Drop ``attempt``, which ``failure``d before the client got a byte, and run the request again."""
+@@ -314,9 +338,7 @@ class _Attempt:
+                     other.cancel()
+                 if error is not None:
+                     return _Failure.of_exception(source, error)
+-                response = task.result()
+-                text = (await response.read()).decode(errors="replace")
+-                return _Failure(source, response.status, text, response.status >= 500)
++                return await _Failure.of_answer(source, task.result())
+             if self.request.streamed and self.d_task in done:
+                 return None
+         return None
+@@ -332,17 +354,17 @@ class _Attempt:
+         except Exception as error:  # noqa: BLE001 - a transport error of the prefill half
+             return _Failure.of_exception("prefill", error)
+         if response.status != 200:
+-            text = (await response.read()).decode(errors="replace")
+-            return _Failure("prefill", response.status, text, response.status >= 500)
+-        return await _stream_failure(response, "prefill")
++            return await _Failure.of_answer("prefill", response)
++        return await _stream_failure(response, "prefill", self.request.protocol.failure)
+ 
+     async def first_event(self) -> Tuple[bytes, Optional[_Failure]]:
+-        """Read the decode stream through its first whole data line while watching the prefill's own stream. Returns
+-        the bytes read and any failure before the client may have them: the prefill's stream reporting one or breaking
+-        first, the decode's stream breaking, or the decode's first event being an error (its bytes are kept, and pass
+-        on unchanged once no retry is left)."""
++        """Read the decode stream through its first event (the first whole data line whose type the protocol does not
++        hold back) while watching the prefill's own stream. Returns the bytes read and any failure before the client
++        may have them: the prefill's stream reporting one or breaking first, the decode's stream breaking, or the
++        decode's first event being an error (its bytes are kept, and pass on unchanged once no retry is left)."""
++        protocol = self.request.protocol
+         self.chunks = self.d_task.result().content.iter_any()
+-        first = asyncio.ensure_future(_first_event(self.chunks))
++        first = asyncio.ensure_future(_first_event(self.chunks, protocol.held_types))
+         watcher = asyncio.ensure_future(self._prefill_failure())
+         try:
+             await asyncio.wait({first, watcher}, return_when=asyncio.FIRST_COMPLETED)
+@@ -357,8 +379,8 @@ class _Attempt:
+                 return b"", _Failure.of_exception("decode", error)
+             if line is None or line == sse.DONE:
+                 return held, None
+-            error, status = sse.stream_failure(line)
+-            return held, None if error is None else _Failure.of_event("decode", error, status)
++            error, status, retryable = protocol.failure(line)
++            return held, None if error is None else _Failure.of_event("decode", error, status, retryable)
+         finally:
+             _drop(first)
+             _drop(watcher)
+@@ -432,31 +454,40 @@ async def _post(session, url: str, body: bytes, headers: Dict[str, str]) -> aioh
+     return await session.post(url, data=body, headers=headers)
+ 
+ 
+-async def _first_event(chunks) -> Tuple[bytes, Optional[bytes]]:
+-    """A stream's bytes through its first whole ``data:`` line, and that line (None when the stream ended before one).
+-    A network chunk may end part-way through a line, or hold several."""
++async def _first_event(chunks, held_types=frozenset()) -> Tuple[bytes, Optional[bytes]]:
++    """A stream's bytes through its first whole ``data:`` line whose JSON ``type`` is not in ``held_types``, and that
++    line (None when the stream ended before one). A network chunk may end part-way through a line, or hold several."""
+     held = bytearray()
+     start = scan = 0
+     async for chunk in chunks:
+         held += chunk
+         while (end := held.find(b"\n", scan)) >= 0:
+             line = bytes(held[start:end]).rstrip()
+-            if line.startswith(b"data:"):
++            if line.startswith(b"data:") and not (held_types and _event_type(line) in held_types):
+                 return bytes(held), line
+             start = scan = end + 1
+         scan = len(held)
+     return bytes(held), None
+ 
+ 
+-async def _stream_failure(response, source: str) -> Optional[_Failure]:
+-    """The failure a server's event stream reports (sse.stream_failure), or None at its end without one."""
++def _event_type(line: bytes):
++    """The ``type`` of a ``data:`` line's JSON object, or None."""
++    try:
++        event = _loads(line[len(b"data:"):])
++    except ValueError:
++        return None
++    return event.get("type") if isinstance(event, dict) else None
++
++
++async def _stream_failure(response, source: str, failure=protocols.DEFAULT.failure) -> Optional[_Failure]:
++    """The failure a server's event stream reports (the protocol's failure), or None at its end without one."""
+     async for line in response.content:
+         line = line.rstrip()
+         if not line.startswith(b"data:") or line == sse.DONE:
+             continue
+-        error, status = sse.stream_failure(line)
++        error, status, retryable = failure(line)
+         if error is not None:
+-            return _Failure.of_event(source, error, status)
++            return _Failure.of_event(source, error, status, retryable)
+     return None
+ 
+ 
+@@ -477,6 +508,13 @@ async def lifespan(_app):
+ 
+ 
+ app = FastAPI(lifespan=lifespan)
++# the request-body limit (vision checkout: always on), outermost
++from sglang_neuron.disaggregation.body_limit import BodyLimitMiddleware  # noqa: E402
++
++app.add_middleware(BodyLimitMiddleware, max_bytes=int(os.environ.get("DSV41_BAL_MAX_BODY_BYTES", "") or 201326592),
++                   name="balancer")
++# DSV41_BAL_FETCH_IMAGES=1 (default): http(s) images fetched once here and inlined (vl_fetch.py)
++_FETCH_IMAGES = os.environ.get("DSV41_BAL_FETCH_IMAGES", "1") == "1"
+ backends: Optional[Backends] = None
+ trace: Optional["Trace"] = None
+ 
+@@ -496,6 +534,7 @@ class _NoAnswer(HTTPException):
+     def __init__(self, url: str, error: BaseException, status: int):
+         super().__init__(status, f"{url}: {type(error).__name__}: {error}"[:500])
+         self.url = url
++        self.kind = type(error).__name__
+ 
+ 
+ async def _ask(session, method: str, url: str, status: int = 502, **kwargs) -> Tuple[int, bytes, str]:
+@@ -523,22 +562,100 @@ def _authorization(headers) -> Dict[str, str]:
+     return {"Authorization": value} if value else {}
+ 
+ 
+-async def _forward(client: Request, endpoint: str):
++async def _forward(client: Request, endpoint: str, protocol: protocols.Protocol = protocols.DEFAULT):
+     origin = _Origin(uuid4().hex, time_ns(), perf_counter(), endpoint) if trace is not None else None
+     try:
+-        request = _Request(await client.body(), client.headers, endpoint, origin)
++        body = await client.body()
++        if protocol.undeliverable is not None:
++            _refuse_undeliverable(body, protocol)
++        if _FETCH_IMAGES and endpoint in protocol.fetch_images:
++            from sglang_neuron.disaggregation import vl_fetch
++            try:
++                body = await vl_fetch.inline(body, endpoint)
++            except vl_fetch.FetchRefused as e:
++                print(f"VL_FETCH_REFUSED {e.reason}", flush=True)
++                raise HTTPException(400, f"image fetch refused: {e.reason}")
++        request = _Request(body, client.headers, endpoint, origin, protocol)
+         await backends.dp_sizes(request.auth)
+         attempt = _Attempt(request)
+     except HTTPException as error:
+         if origin is not None:
+             refused = _Failure("balancer", error.status_code, str(error.detail), False)
+             trace.put(_trace_item(origin, "rejected", refused))
+-        raise
++        if protocol.error_json is None:
++            raise
++        return JSONResponse(protocol.error_json(error.status_code, _refusal_text(error)),
++                            status_code=error.status_code)
+     if request.streamed:
+         return await _answer(request, attempt)
+     return await _unless_client_leaves(client, _answer(request, attempt))
+ 
+ 
++def _refuse_undeliverable(raw: bytes, protocol: protocols.Protocol) -> None:
++    """A 400 for a request with an image SGLang would drop (protocols.undeliverable). A body that is no JSON object is
++    left to _Request, which refuses it."""
++    try:
++        body = _loads(raw)
++    except ValueError:
++        return
++    where = protocol.undeliverable(body) if isinstance(body, dict) else None
++    if where is not None:
++        raise HTTPException(400, f"image not deliverable: {where}")
++
++
++def _refusal_text(error: HTTPException) -> str:
++    """The client's text of a request the balancer refused, on a protocol route: a server the balancer got no answer
++    from is named by its role only (the address goes to the log and the trace)."""
++    if isinstance(error, _NoAnswer):
++        server = urlparse(error.url)
++        role = "prefill" if f"{server.scheme}://{server.netloc}" in backends.prefill else "decode"
++        log.warning("no answer from %s", error.detail)
++        return f"{role} server: no answer ({error.kind})"
++    return str(error.detail)
++
++
++def _failure_text(failure: _Failure) -> str:
++    """The client's text of a failure on a protocol route: the node's own message, or the failing half's role and what
++    went wrong, never a server's address (the full error goes to the trace)."""
++    if failure.kind is not None:
++        return f"{failure.source} server: no answer ({failure.kind})"
++    if failure.body is not None:
++        message = protocols.scrub_text(_node_message(failure.body))  # (no source location of the node)
++        return message if message is not None else f"{failure.source} server answered HTTP {failure.status}"
++    return failure.error
++
++
++def _node_message(body: bytes) -> Optional[str]:
++    """``error.message`` (or a string ``error``) of a node's JSON error answer, or None for a body that has none."""
++    try:
++        answer = _loads(body)
++    except ValueError:
++        return None
++    error = answer.get("error") if isinstance(answer, dict) else None
++    if isinstance(error, dict) and isinstance(error.get("message"), str):
++        return error["message"]
++    return error if isinstance(error, str) else None
++
++
++def _failure_response(request: _Request, failure: _Failure) -> Response:
++    """The answer to a request that failed before the client got a byte. A protocol route passes a node's JSON error
++    answer on unchanged (status, body, Content-Type) and gives any other failure in the protocol's format."""
++    protocol = request.protocol
++    if protocol.error_json is None:
++        return JSONResponse(failure.answer(), status_code=failure.status)
++    if protocol.pass_node_errors and failure.body is not None and _is_json(failure.body):
++        return Response(protocols.scrub_error_body(failure.body), status_code=failure.status, media_type=failure.media or "application/json")  # noqa: E501 (its message without the node's source locations)
++    return JSONResponse(protocol.error_json(failure.status, _failure_text(failure)), status_code=failure.status)
++
++
++def _is_json(body: bytes) -> bool:
++    try:
++        _loads(body)
++    except ValueError:
++        return False
++    return True
++
++
+ async def _answer(request: _Request, attempt: _Attempt):
+     """The answer to a request whose first attempt runs: a failure, the stream, or the decode's whole body. A
+     cancellation (the client left) ends the attempt as ``client_left``."""
+@@ -549,7 +666,7 @@ async def _answer(request: _Request, attempt: _Attempt):
+             failure = await attempt.accepted()
+         if failure is not None:
+             await attempt.end("failed", failure)
+-            return JSONResponse(failure.answer(), status_code=failure.status)
++            return _failure_response(request, failure)
+         if request.streamed:
+             return StreamingResponse(_stream(request, attempt), media_type="text/event-stream")
+         response = attempt.d_task.result()
+@@ -611,11 +728,17 @@ async def _stream(request: _Request, attempt: _Attempt):
+         if failure is not None and not held:
+             # nothing of the decode's to pass on: the failure ends the stream as an error event
+             status = "failed"
++            if request.protocol.error_sse is not None:
++                yield request.protocol.error_sse(failure.status, _failure_text(failure))
++                return
+             yield b"data: " + _dumps(failure.answer()) + b"\n\n"
+             yield sse.DONE + b"\n\n"
+             return
+         if held:
+-            attempt.release()  # the decode streams the first token, so the prefill is done
++            # the decode streams the first token, so the prefill is done (a Responses stream's first event,
++            # response.created, comes before that: its prefill count ends early, which matters only with more than
++            # one prefill target)
++            attempt.release()
+             attempt.mark("first_chunk")
+             yield held
+             async for chunk in attempt.chunks:
+@@ -717,6 +840,61 @@ async def chat_completions(request: Request):
+     return await _forward(request, "v1/chat/completions")
+ 
+ 
++@app.post("/v1/messages")
++async def messages(request: Request):
++    """Anthropic's Messages API (``?beta=true`` and any other query string is not passed on; the nodes read none)."""
++    return await _forward(request, "v1/messages", protocols.MESSAGES)
++
++
++@app.post("/v1/responses")
++async def responses(request: Request):
++    return await _forward(request, "v1/responses", protocols.RESPONSES)
++
++
++@app.post("/v1/messages/count_tokens")
++async def count_tokens(request: Request):
++    """The first decode server's count: it renders the prompt only, so no image is fetched and no prefill runs."""
++    return await _to_decode(request, "v1/messages/count_tokens", protocols.MESSAGES)
++
++
++# SGLang's answer to a stored response's retrieval or cancel when it keeps no store, which a PD server cannot
++# (serving_responses.py _response_store_disabled_error("response_id")); answered here, so the client's id never goes
++# into a server URL
++_STORE_DISABLED = ("Response store is disabled. Stateful Responses require --enable-response-store on a standalone "
++                   "server; response storage is unavailable in PD mode.")
++
++
++@app.get("/v1/responses/{response_id}")
++async def retrieve_response(response_id: str):
++    return _store_disabled()
++
++
++@app.post("/v1/responses/{response_id}/cancel")
++async def cancel_response(response_id: str):
++    return _store_disabled()
++
++
++def _store_disabled() -> Response:
++    error = protocols.openai_error(400, _STORE_DISABLED)
++    error["error"]["param"] = "response_id"
++    return JSONResponse(error, status_code=400)
++
++
++async def _to_decode(request: Request, path: str, protocol: protocols.Protocol) -> Response:
++    """The first decode server's answer to the client's body, its status and body unchanged: the client's
++    Authorization goes on, the body as JSON (the node checks the Content-Type), the query string does not. A
++    server that does not answer is a 502 in the protocol's format."""
++    headers = {"Content-Type": "application/json", **_authorization(request.headers)}
++    body = await request.body()
++    try:
++        async with aiohttp.ClientSession() as session:
++            status, answer, media = await _ask(session, "POST", f"{backends.decode[0]}/{path}", data=body,
++                                               headers=headers)
++    except _NoAnswer as error:
++        return JSONResponse(protocol.error_json(error.status_code, _refusal_text(error)), status_code=error.status_code)
++    return Response(protocols.scrub_error_body(answer) if status >= 400 else answer, status_code=status, media_type=media)  # noqa: E501 (an error without the node's source locations)
++
++
+ @app.get("/health")
+ async def health():
+     return Response(status_code=200)
+@@ -833,6 +1011,9 @@ def main(argv=None) -> None:
+         log.warning("--prefill %s is a loopback address, which the decode servers are told to bootstrap from: a decode "
+                     "server on another host fails at its bootstrap timeout; give the prefill server's own address",
+                     ", ".join(loopback))
++    if _FETCH_IMAGES:
++        from sglang_neuron.disaggregation import vl_fetch
++        vl_fetch.check_version()  # the pinned connector follows a read aiohttp version
+     backends = Backends(args.prefill, args.bootstrap_port, args.decode, args.timeout_s, retry=not args.no_retry)
+     trace = Trace(args.trace_file) if args.trace_file else None
+     # timeout_keep_alive > the AgentX client (aiperf) keep-alive of 300 s: with uvicorn's default 5 s an idle pooled
+diff --git a/sglang_neuron/disaggregation/body_limit.py b/sglang_neuron/disaggregation/body_limit.py
+new file mode 100644
+index 0000000..3fa075b
+--- /dev/null
++++ b/sglang_neuron/disaggregation/body_limit.py
+@@ -0,0 +1,65 @@
++# SPDX-License-Identifier: Apache-2.0
++"""Request-body limit: an outermost pure-ASGI middleware for the balancer (always, in the
++vision checkout) and both nodes (DSV41_VL=1). 413 when Content-Length is over the limit (nothing read), or as soon as a
++chunked body passes it (the rest not read); one log line VL_BODY_TOO_LARGE."""
++from __future__ import annotations
++
++class _TooLarge(Exception):
++    pass
++
++
++class BodyLimitMiddleware:
++    """Pure ASGI (outermost): Content-Length over the limit -> 413 before any read; chunked bodies counted while read,
++    413 as soon as the count passes the limit (the rest is not read). One log line VL_BODY_TOO_LARGE."""
++
++    def __init__(self, app, max_bytes: int, name: str = "node"):
++        self.app, self.max, self.name = app, int(max_bytes), name
++
++    async def _413(self, send):
++        body = b'{"error":{"message":"request body too large","type":"RequestEntityTooLarge","code":413}}'
++        await send({"type": "http.response.start", "status": 413,
++                    "headers": [(b"content-type", b"application/json"), (b"content-length", str(len(body)).encode())]})
++        await send({"type": "http.response.body", "body": body})
++
++    async def __call__(self, scope, receive, send):
++        if scope.get("type") != "http":
++            return await self.app(scope, receive, send)
++        for k, v in scope.get("headers") or []:
++            if k.lower() == b"content-length":
++                try:
++                    n = int(v)
++                except ValueError:
++                    n = -1
++                if n > self.max:
++                    print(f"VL_BODY_TOO_LARGE {self.name} content-length {n} > {self.max}", flush=True)
++                    return await self._413(send)
++        count = [0]
++        started = [False]
++        refused = [False]
++
++        async def recv():
++            msg = await receive()
++            if msg.get("type") == "http.request":
++                count[0] += len(msg.get("body", b"") or b"")
++                if count[0] > self.max:
++                    if not refused[0]:
++                        # the 413 goes out here, before the app sees the error: FastAPI's body parsing turns an
++                        # exception from receive into its own 400, which snd then drops
++                        refused[0] = True
++                        print(f"VL_BODY_TOO_LARGE {self.name} streamed > {self.max}", flush=True)
++                        if not started[0]:
++                            started[0] = True
++                            await self._413(send)
++                    raise _TooLarge()
++            return msg
++
++        async def snd(msg):
++            if refused[0]:
++                return  # the 413 is already sent: whatever the app answers to the cut body is dropped
++            if msg.get("type") == "http.response.start":
++                started[0] = True
++            await send(msg)
++        try:
++            await self.app(scope, recv, snd)
++        except _TooLarge:
++            pass
+diff --git a/sglang_neuron/disaggregation/protocols.py b/sglang_neuron/disaggregation/protocols.py
+new file mode 100644
+index 0000000..c8b61f5
+--- /dev/null
++++ b/sglang_neuron/disaggregation/protocols.py
+@@ -0,0 +1,272 @@
++# SPDX-License-Identifier: Apache-2.0
++"""The protocols of the balancer's routes: what a route's stream holds back before its first event,
++which events report a failure and with what status, the shape of the balancer's own errors, which request fields name
++a request's own id, and which images a request carries where SGLang would drop them.
++
++DEFAULT is the protocol of ``/generate``, ``/v1/completions`` and ``/v1/chat/completions``; each of its fields is the
++balancer's behaviour before these protocols existed. MESSAGES is Anthropic's ``/v1/messages`` and RESPONSES OpenAI's
++``/v1/responses``: the balancer forwards both to the nodes' own SGLang handlers, adding the same PD fields as for chat.
++
++- ``held_types``: the ``type`` of a stream's ``data:`` events the balancer reads past before the stream's first event,
++  the one that decides whether the run failed (Anthropic's ``message_start`` precedes even an error event). RESPONSES
++  holds none: ``response.created`` goes to the client at once, as SGLang sends it, so a prefill failure after it is
++  not retried on that route.
++- ``failure(line)``: (error, HTTP status or None, retryable or None) for one ``data:`` line, or (None, None, None) for
++  an output event; a None retryable means "by status" (a 4xx is not retried).
++- ``error_json(status, text)``, ``error_sse(status, text)``: the balancer's own errors in the protocol's format, as a
++  body and as the one event of a stream that failed before any byte; None for DEFAULT, whose errors keep their
++  ``{"error", "source"}`` body and ``data:`` event.
++- ``pass_node_errors``: a node's HTTP error answer goes to the client as the node gave it.
++- ``rid_keys``: a request that names one of these runs once (a second run would reuse its id on the servers).
++- ``fetch_images``: the routes whose http(s) images the balancer fetches and inlines (vl_fetch.py).
++- ``undeliverable(body)``: the place of the first image SGLang would drop, or None: only the places
++  where SGLang hands an image to the model take one, and the balancer refuses any other image with a 400.
++"""
++from __future__ import annotations
++
++import json
++from dataclasses import dataclass
++from typing import Callable, Optional, Tuple
++
++from sglang_neuron.disaggregation import sse
++
++# SGLang's Anthropic error types by HTTP status (entrypoints/http_server.py validation_exception_handler and
++# entrypoints/anthropic/serving.py ERROR_TYPE_MAP); a status neither names is an api_error, as there
++ANTHROPIC_TYPES = {400: "invalid_request_error", 401: "authentication_error", 403: "permission_error",
++                   404: "not_found_error", 408: "request_timeout_error", 413: "request_too_large",
++                   422: "invalid_request_error", 429: "rate_limit_error", 500: "api_error", 502: "api_error",
++                   503: "overloaded_error", 504: "api_error"}
++# the reverse, for an Anthropic error event; a type it does not name is a 502
++ANTHROPIC_STATUS = {"invalid_request_error": 400, "authentication_error": 401, "permission_error": 403,
++                    "not_found_error": 404, "request_timeout_error": 408, "request_too_large": 413,
++                    "rate_limit_error": 429, "api_error": 500, "overloaded_error": 503}
++IMAGE_TYPES = ("image", "input_image", "image_url")
++# the keys under which content nests: Anthropic's tool_result and search_result content, Responses' tool outputs
++_NESTED = ("content", "output")
++
++
++@dataclass(frozen=True)
++class Protocol:
++    name: str
++    held_types: frozenset
++    failure: Callable[[bytes], Tuple[Optional[str], Optional[int], Optional[bool]]]
++    error_json: Optional[Callable[[int, str], dict]]
++    error_sse: Optional[Callable[[int, str], bytes]]
++    pass_node_errors: bool
++    rid_keys: Tuple[str, ...]
++    fetch_images: Tuple[str, ...]
++    undeliverable: Optional[Callable[[dict], Optional[str]]]
++
++
++def _event(line: bytes):
++    """The JSON object of a ``data:`` line, or None for a line that holds none."""
++    try:
++        event = json.loads(line[len(b"data:"):])
++    except ValueError:
++        return None
++    return event if isinstance(event, dict) else None
++
++
++def _http_status(value) -> Optional[int]:
++    return value if isinstance(value, int) and not isinstance(value, bool) and 100 <= value < 600 else None
++
++
++def _default_failure(line: bytes):
++    error, status = sse.stream_failure(line)
++    return error, status, None
++
++
++def _messages_failure(line: bytes):
++    """Anthropic's ``error`` event (its HTTP status from its ``error.type``); else the chat rules (sse)."""
++    event = _event(line)
++    if event is not None and event.get("type") == "error":
++        error = event.get("error") if isinstance(event.get("error"), dict) else {}
++        kind = error.get("type")
++        message = error.get("message")
++        return (str(message) if message else f"stream error: {kind}"), ANTHROPIC_STATUS.get(kind, 502), None
++    return _default_failure(line)
++
++
++def _responses_failure(line: bytes):
++    """``response.failed`` (not retried: a refusal of the request, such as the image admission's, also ends a
++    Responses stream this way) and the ``error`` event (its HTTP status from its integer ``code``);
++    else the chat rules (sse)."""
++    event = _event(line)
++    kind = event.get("type") if event is not None else None
++    if kind == "response.failed":
++        response = event.get("response") if isinstance(event.get("response"), dict) else {}
++        error = response.get("error") if isinstance(response.get("error"), dict) else {}
++        return str(error.get("message") or "response.failed"), None, False
++    if kind == "error":
++        return str(event.get("message") or "stream error"), _http_status(event.get("code")), None
++    return _default_failure(line)
++
++
++def _dumps(value) -> bytes:
++    return json.dumps(value, separators=(",", ":")).encode()
++
++
++def anthropic_error(status: int, text: str) -> dict:
++    return {"type": "error", "error": {"type": ANTHROPIC_TYPES.get(status, "api_error"), "message": text}}
++
++
++def openai_error(status: int, text: str) -> dict:
++    return {"error": {"message": text, "type": "invalid_request_error" if status < 500 else "server_error",
++                      "param": None, "code": status}}
++
++
++def _anthropic_error_sse(status: int, text: str) -> bytes:
++    return b"event: error\ndata: " + _dumps(anthropic_error(status, text)) + b"\n\n"
++
++
++def _openai_error_sse(status: int, text: str) -> bytes:
++    event = {"type": "error", "code": str(status), "message": text, "param": None, "sequence_number": 0}
++    return b"event: error\ndata: " + _dumps(event) + b"\n\n"
++
++
++def _first_image(node, where: str) -> Optional[str]:
++    """The place of the first image at or under ``node`` (content nested in content), or None."""
++    if isinstance(node, dict):
++        if node.get("type") in IMAGE_TYPES:
++            return where
++        for key in _NESTED:
++            found = _first_image(node.get(key), f"{where}.{key}")
++            if found:
++                return found
++    elif isinstance(node, list):
++        for i, item in enumerate(node):
++            found = _first_image(item, f"{where}[{i}]")
++            if found:
++                return found
++    return None
++
++
++def _anthropic_source_ok(source) -> bool:
++    """A source SGLang turns into an image (anthropic/serving.py _convert_anthropic_image_source_to_openai_part): base64
++    with data, or another type with a URL."""
++    if not isinstance(source, dict):
++        return False
++    if source.get("type") == "base64":
++        return isinstance(source.get("data"), str) and source["data"] != ""
++    return isinstance(source.get("url"), str) and source["url"] != ""
++
++
++def messages_undeliverable(body: dict) -> Optional[str]:
++    """Anthropic: an image block reaches the model at the top of a user or assistant message's content, and in the
++    content of a tool_result of a user message, each with a source SGLang reads. The system prompt, a system message, an
++    assistant's tool_result, and content nested any deeper (a tool_result or search_result inside one) keep only text."""
++    if isinstance(body.get("system"), list):
++        found = _first_image(body["system"], "system")
++        if found:
++            return found
++    messages = body.get("messages")
++    for i, message in enumerate(messages if isinstance(messages, list) else []):
++        if not isinstance(message, dict) or not isinstance(message.get("content"), list):
++            continue
++        role = message.get("role")
++        for j, block in enumerate(message["content"]):
++            where = f"messages[{i}].content[{j}]"
++            if not isinstance(block, dict):
++                continue
++            if block.get("type") == "image" and role != "system":
++                if not _anthropic_source_ok(block.get("source")):
++                    return where
++                continue
++            if block.get("type") in IMAGE_TYPES:
++                return where
++            nested = block.get("content")
++            for k, item in enumerate(nested if isinstance(nested, list) else []):
++                inner = f"{where}.content[{k}]"
++                if (role == "user" and block.get("type") == "tool_result" and isinstance(item, dict)
++                        and item.get("type") == "image"):
++                    if not _anthropic_source_ok(item.get("source")):
++                        return inner
++                    continue
++                found = _first_image(item, inner)
++                if found:
++                    return found
++    return None
++
++
++def _responses_url_ok(part: dict) -> bool:
++    """An input_image or chat-form image_url part with a URL (serving_responses.py
++    _normalize_response_content_part_for_chat); an input_image with only a file_id has none."""
++    url = part.get("image_url")
++    if isinstance(url, dict):
++        url = url.get("url")
++    return isinstance(url, str) and url != ""
++
++
++def responses_undeliverable(body: dict) -> Optional[str]:
++    """Responses: an image part reaches the model in the content of a message item whose role is not system or
++    developer (those become the one system message, text only); a tool output keeps only its text."""
++    items = body.get("input")
++    for i, item in enumerate(items if isinstance(items, list) else []):
++        if not isinstance(item, dict):
++            continue
++        where = f"input[{i}]"
++        content = item.get("content")
++        if (item.get("type") in (None, "message") and item.get("role") not in ("system", "developer")
++                and isinstance(content, list)):
++            for j, part in enumerate(content):
++                inner = f"{where}.content[{j}]"
++                if isinstance(part, dict) and part.get("type") in ("input_image", "image_url"):
++                    if not _responses_url_ok(part):
++                        return inner
++                    continue
++                found = _first_image(part, inner)
++                if found:
++                    return found
++            continue
++        found = _first_image(item, where)
++        if found:
++            return found
++    return None
++
++
++DEFAULT = Protocol("default", frozenset(), _default_failure, None, None, False, ("rid",),
++                   ("generate", "v1/chat/completions"), None)
++MESSAGES = Protocol("messages", frozenset({"message_start", "ping"}), _messages_failure, anthropic_error,
++                    _anthropic_error_sse, True, ("rid",), ("v1/messages",), messages_undeliverable)
++RESPONSES = Protocol("responses", frozenset(), _responses_failure, openai_error, _openai_error_sse, True,
++                     ("rid", "request_id"), ("v1/responses",), responses_undeliverable)
++
++
++# ---- a node's error answer on these routes, without the server's source locations ------------------------------
++# (the node scrubs its validation answers itself, models/dsv41/dsv41api/error_scrub.py; this is the same rule again on
++# the answers the balancer passes on, so a node without it does not reach the client unscrubbed)
++import re  # noqa: E402
++
++_LEAK_LINE = re.compile(r'^\s*File ".*", line \d+, in .*$|^\s*Traceback \(most recent call last\):\s*$')
++
++
++def scrub_text(text):
++    """text without its source-location and traceback-header lines (the same object when it has none)."""
++    if not isinstance(text, str) or ("File \"" not in text and "Traceback" not in text):
++        return text
++    lines = text.split("\n")
++    kept = [line for line in lines if not _LEAK_LINE.match(line)]
++    return text if len(kept) == len(lines) else "\n".join(kept)
++
++
++def scrub_error_body(body: bytes) -> bytes:
++    """A node's JSON error body with its top-level ``message`` and ``error.message`` scrubbed (scrub_text); the same
++    bytes when nothing changes or the body is not a JSON object."""
++    try:
++        answer = json.loads(body)
++    except (ValueError, TypeError):
++        return body
++    if not isinstance(answer, dict):
++        return body
++    changed = False
++    if isinstance(answer.get("message"), str):
++        m = scrub_text(answer["message"])
++        changed |= m is not answer["message"]
++        answer["message"] = m
++    error = answer.get("error")
++    if isinstance(error, dict) and isinstance(error.get("message"), str):
++        m = scrub_text(error["message"])
++        changed |= m is not error["message"]
++        error["message"] = m
++    return _dumps(answer) if changed else body
++
+diff --git a/sglang_neuron/disaggregation/vl_fetch.py b/sglang_neuron/disaggregation/vl_fetch.py
+new file mode 100644
+index 0000000..e017370
+--- /dev/null
++++ b/sglang_neuron/disaggregation/vl_fetch.py
+@@ -0,0 +1,364 @@
++# SPDX-License-Identifier: Apache-2.0
++"""The balancer's image downloader (DSV41_BAL_FETCH_IMAGES=1, the vision default).
++
++OpenAI chat image_url.url and /generate image_data strings that start with http:// or https:// are fetched once here
++and inlined as data:image/<png|jpeg|gif|webp|bmp>;base64 URLs (the subtype from the file's magic bytes), so both nodes
++see the same bytes and neither node ever fetches; so are the image URLs of /v1/messages and /v1/responses (_image_refs).
++Every hop (the first URL and each redirect target):
++  1 one parser: u = yarl.URL(url) (aiohttp's own yarl); scheme http/https, port 80/443 (+ DSV41_BAL_FETCH_PORTS), no
++    userinfo, a raw_host; the same u object goes to session.get, so the host checked is the host connected
++  2 the allowed addresses, decided before any connection: an IP literal (aiohttp.helpers.is_ip_address) must parse
++    strictly with ipaddress (127.1, 2130706433, 0127.0.0.1 refused); a name resolves with loop.getaddrinfo; every
++    address must pass allowed_ip (public, not multicast; IPv4-mapped judged as IPv4; IPv4-compatible, NAT64, 6to4,
++    Teredo, site-local refused)
++  3 a PinnedConnector per hop: PinnedResolver({raw_host: allowed}) (no fallback, no DNS), no DNS cache, force_close,
++    trust_env=False, allow_redirects=False; before create_connection (TLS, request bytes) the connected socket's peer
++    must be in allowed (VL_FETCH_CONNECT <ip> per attempt)
++  4 redirects 301/302/303/307/308, at most 3, Location joined per RFC 3986 (u.join), every check again
++  5 total 10 s, connect 3 s, <= 20 MiB (Content-Length and streamed), 2xx only, <= 4 parallel, <= 128 MiB a request
++Failures: HTTP 400 "image fetch refused: <reason>" (no address echoed), log VL_FETCH_REFUSED <reason>.
++"""
++from __future__ import annotations
++
++import asyncio
++import base64
++import ipaddress
++import json
++import logging
++import os
++import re
++import socket
++import sys
++
++import aiohttp
++import yarl
++from aiohttp.client_exceptions import ClientConnectorCertificateError, ClientConnectorError, ClientConnectorSSLError
++
++log = logging.getLogger("vl_fetch")
++
++# _wrap_create_connection below follows these aiohttp versions' TCPConnector._wrap_create_connection
++SUPPORTED_AIOHTTP = ("3.14.5",)
++MIB = 1 << 20
++MAX_BYTES = 20 * MIB
++MAX_REQ_BYTES = 128 * MIB
++MAX_REDIRECTS = 3
++TOTAL_S, CONNECT_S = 10.0, 3.0
++PARALLEL = 4
++REDIRECT_CODES = (301, 302, 303, 307, 308)
++_DENY6 = [ipaddress.ip_network(n) for n in ("::/96", "64:ff9b::/96", "64:ff9b:1::/48", "2002::/16", "2001::/32",
++                                              "fec0::/10")]
++
++
++class FetchRefused(Exception):
++    def __init__(self, reason: str):
++        super().__init__(reason)
++        self.reason = reason
++
++
++def check_version() -> None:
++    if aiohttp.__version__ not in SUPPORTED_AIOHTTP:
++        raise RuntimeError(f"DSV41_BAL_FETCH_IMAGES=1: aiohttp {aiohttp.__version__} is not a version the pinned "
++                           f"connector was checked against ({', '.join(SUPPORTED_AIOHTTP)}); set "
++                           "DSV41_BAL_FETCH_IMAGES=0 or pin aiohttp")
++
++
++def allowed_ports() -> set:
++    extra = os.environ.get("DSV41_BAL_FETCH_PORTS", "")
++    return {80, 443} | {int(p) for p in extra.replace(",", " ").split() if p}
++
++
++def allowed_ip(ip) -> bool:
++    ip = ipaddress.ip_address(ip) if not isinstance(ip, (ipaddress.IPv4Address, ipaddress.IPv6Address)) else ip
++    if ip.version == 6:
++        if ip.ipv4_mapped is not None:
++            return allowed_ip(ip.ipv4_mapped)
++        if any(ip in n for n in _DENY6):
++            return False
++    return bool(ip.is_global) and not ip.is_multicast
++
++
++def check_url(u: yarl.URL, ports=None) -> None:
++    if u.scheme not in ("http", "https"):
++        raise FetchRefused("scheme")
++    if u.port not in (ports if ports is not None else allowed_ports()):
++        raise FetchRefused("port")
++    if u.user or u.password:
++        raise FetchRefused("userinfo")
++    if not u.raw_host:
++        raise FetchRefused("no_host")
++
++
++async def allowed_addresses(u: yarl.URL, getaddrinfo=None) -> list:
++    """The addresses this hop may connect to (all must pass allowed_ip, else the hop is refused)."""
++    from aiohttp.helpers import is_ip_address
++    host = u.raw_host
++    if is_ip_address(host):
++        try:
++            ips = [str(ipaddress.ip_address(host))]
++        except ValueError:
++            raise FetchRefused("ip_literal")
++    else:
++        gai = getaddrinfo or asyncio.get_running_loop().getaddrinfo
++        try:
++            infos = await gai(host, u.port, type=socket.SOCK_STREAM)
++        except OSError:
++            raise FetchRefused("resolve")
++        ips = sorted({str(ipaddress.ip_address(i[4][0])) for i in infos})
++        if not ips:
++            raise FetchRefused("resolve")
++    for ip in ips:
++        if not allowed_ip(ip):
++            raise FetchRefused("address")
++    return ips
++
++
++class PinnedResolver(aiohttp.abc.AbstractResolver):
++    """Returns the hop's allowed addresses for its host only; anything else raises (no other resolver, no DNS)."""
++
++    def __init__(self, mapping: dict):
++        self.mapping = {k: list(v) for k, v in mapping.items()}
++        self.calls = []
++
++    async def resolve(self, host, port=0, family=socket.AF_INET):
++        self.calls.append(host)
++        if host not in self.mapping:
++            raise OSError(f"PinnedResolver: {host!r} is not pinned")
++        out = []
++        for ip in self.mapping[host]:
++            fam = socket.AF_INET6 if ":" in ip else socket.AF_INET
++            out.append({"hostname": host, "host": ip, "port": port, "family": fam, "proto": 0,
++                        "flags": socket.AI_NUMERICHOST})
++        return out
++
++    async def close(self):
++        return None
++
++
++def _peer_ip(sock) -> str:
++    return str(ipaddress.ip_address(sock.getpeername()[0].split("%")[0]))
++
++
++class PinnedConnector(aiohttp.TCPConnector):
++    """aiohttp 3.14.5's _wrap_create_connection with the peer check between the TCP connect and create_connection
++    (TLS and the request come after it: a refused peer gets no byte). connect_fn / peername_fn: test injection."""
++
++    def __init__(self, allowed, *a, connect_fn=None, peername_fn=None, on_connect=None, **kw):
++        super().__init__(*a, **kw)
++        self._allowed = {str(ipaddress.ip_address(x)) for x in allowed}
++        self._connect_fn = connect_fn
++        self._peername_fn = peername_fn or _peer_ip
++        self._on_connect = on_connect
++
++    async def _wrap_create_connection(self, *args, addr_infos, req, timeout, client_error=ClientConnectorError,
++                                      **kwargs):
++        import aiohappyeyeballs
++        from aiohttp.connector import cert_errors, ssl_errors
++        from aiohttp.helpers import ceil_timeout
++        try:
++            async with ceil_timeout(timeout.sock_connect, ceil_threshold=timeout.ceil_threshold):
++                start = self._connect_fn or aiohappyeyeballs.start_connection
++                sock = await start(addr_infos=addr_infos, local_addr_infos=self._local_addr_infos,
++                                   happy_eyeballs_delay=self._happy_eyeballs_delay, interleave=self._interleave,
++                                   loop=self._loop, socket_factory=self._socket_factory)
++                peer = self._peername_fn(sock)
++                print(f"VL_FETCH_CONNECT {peer}", flush=True)
++                if self._on_connect is not None:
++                    self._on_connect(peer)
++                if peer not in self._allowed:
++                    sock.close()
++                    raise FetchRefused("peer")
++                if kwargs.get("ssl") and self._ssl_shutdown_timeout and sys.version_info >= (3, 11):
++                    kwargs["ssl_shutdown_timeout"] = self._ssl_shutdown_timeout
++                return await self._loop.create_connection(*args, **kwargs, sock=sock)
++        except cert_errors as exc:
++            raise ClientConnectorCertificateError(req.connection_key, exc) from exc
++        except ssl_errors as exc:
++            raise ClientConnectorSSLError(req.connection_key, exc) from exc
++        except OSError as exc:
++            if exc.errno is None and isinstance(exc, asyncio.TimeoutError):
++                raise
++            raise client_error(req.connection_key, exc) from exc
++
++
++def sniff(b: bytes):
++    if b.startswith(b"\x89PNG\r\n\x1a\n"):
++        return "png"
++    if b.startswith(b"\xff\xd8\xff"):
++        return "jpeg"
++    if b[:6] in (b"GIF87a", b"GIF89a"):
++        return "gif"
++    if b[:4] == b"RIFF" and b[8:12] == b"WEBP":
++        return "webp"
++    if b[:2] == b"BM":
++        return "bmp"
++    return None
++
++
++class Fetcher:
++    """One fetch of one URL; the injected functions are for the CPU tests (bal_fetch_test.py) only."""
++
++    def __init__(self, getaddrinfo=None, connect_fn=None, peername_fn=None, ports=None, total_s=TOTAL_S,
++                 connect_s=CONNECT_S, max_bytes=MAX_BYTES):
++        self.getaddrinfo, self.connect_fn, self.peername_fn = getaddrinfo, connect_fn, peername_fn
++        self.ports = ports
++        self.total_s, self.connect_s, self.max_bytes = total_s, connect_s, max_bytes
++        self.resolvers = []  # (raw_host, PinnedResolver) per hop
++        self.connects = []  # peer ips of the connection attempts
++
++    async def fetch(self, url: str) -> bytes:
++        try:
++            async with asyncio.timeout(self.total_s):
++                return await self._fetch(url)
++        except TimeoutError:
++            raise FetchRefused("timeout")
++
++    async def _fetch(self, url: str) -> bytes:
++        try:
++            u = yarl.URL(url)
++        except (ValueError, TypeError):
++            raise FetchRefused("url")
++        for hop in range(MAX_REDIRECTS + 1):
++            check_url(u, self.ports)
++            allowed = await allowed_addresses(u, self.getaddrinfo)
++            res = PinnedResolver({u.raw_host: allowed})
++            self.resolvers.append((u.raw_host, res))
++            conn = PinnedConnector(allowed, resolver=res, use_dns_cache=False, force_close=True,
++                                   connect_fn=self.connect_fn, peername_fn=self.peername_fn,
++                                   on_connect=self.connects.append)
++            to = aiohttp.ClientTimeout(total=None, sock_connect=self.connect_s, connect=self.connect_s)
++            async with aiohttp.ClientSession(connector=conn, trust_env=False, timeout=to) as s:
++                try:
++                    async with s.get(u, allow_redirects=False) as r:
++                        if r.status in REDIRECT_CODES:
++                            loc = r.headers.get("Location")
++                            if not loc:
++                                raise FetchRefused("redirect_location")
++                            try:
++                                u = u.join(yarl.URL(loc))
++                            except (ValueError, TypeError):
++                                raise FetchRefused("redirect_location")
++                            continue
++                        if 300 <= r.status < 400:
++                            raise FetchRefused("redirect_status")
++                        if not 200 <= r.status < 300:
++                            raise FetchRefused("status")
++                        if r.content_length is not None and r.content_length > self.max_bytes:
++                            raise FetchRefused("too_large")
++                        buf = bytearray()
++                        async for chunk in r.content.iter_chunked(1 << 16):
++                            buf += chunk
++                            if len(buf) > self.max_bytes:
++                                raise FetchRefused("too_large")
++                        return bytes(buf)
++                except FetchRefused:
++                    raise
++                except aiohttp.ClientError as e:
++                    if isinstance(getattr(e, "__cause__", None), FetchRefused):
++                        raise e.__cause__
++                    raise FetchRefused("connect")
++        raise FetchRefused("redirects")
++
++
++def _image_refs(body: dict, endpoint: str) -> list:
++    """[(container, key)] of every image string the request carries (chat image_url.url, /generate image_data; the
++    API routes' places: an Anthropic image block's non-base64 source.url, at the top of a message's
++    content or in a user tool_result's content, and a Responses input_image's or chat-form image_url part's URL)."""
++    refs = []
++    if endpoint.endswith("chat/completions"):
++        for m in body.get("messages") or []:
++            c = m.get("content") if isinstance(m, dict) else None
++            for it in c if isinstance(c, list) else []:
++                if isinstance(it, dict) and it.get("type") == "image_url":
++                    iu = it.get("image_url")
++                    if isinstance(iu, dict) and isinstance(iu.get("url"), str):
++                        refs.append((iu, "url"))
++                    elif isinstance(iu, str):
++                        refs.append((it, "image_url"))
++    elif endpoint.endswith("generate"):
++        d = body.get("image_data")
++        if isinstance(d, str):
++            refs.append((body, "image_data"))
++        elif isinstance(d, list):
++            for i, x in enumerate(d):
++                if isinstance(x, str):
++                    refs.append((d, i))
++                elif isinstance(x, list):
++                    refs += [(x, j) for j, y in enumerate(x) if isinstance(y, str)]
++    elif endpoint == "v1/messages":
++        for m in body.get("messages") or []:
++            c = m.get("content") if isinstance(m, dict) else None
++            for it in c if isinstance(c, list) else []:
++                if not isinstance(it, dict):
++                    continue
++                if it.get("type") == "image":
++                    _anthropic_ref(it, refs)
++                elif it.get("type") == "tool_result" and m.get("role") == "user":
++                    tc = it.get("content")
++                    for x in tc if isinstance(tc, list) else []:
++                        if isinstance(x, dict) and x.get("type") == "image":
++                            _anthropic_ref(x, refs)
++    elif endpoint == "v1/responses":
++        items = body.get("input")
++        for item in items if isinstance(items, list) else []:
++            c = item.get("content") if isinstance(item, dict) else None
++            for it in c if isinstance(c, list) else []:
++                if isinstance(it, dict) and it.get("type") in ("input_image", "image_url"):
++                    iu = it.get("image_url")
++                    if isinstance(iu, dict) and isinstance(iu.get("url"), str):
++                        refs.append((iu, "url"))
++                    elif isinstance(iu, str):
++                        refs.append((it, "image_url"))
++    return refs
++
++
++def _anthropic_ref(block: dict, refs: list) -> None:
++    s = block.get("source")
++    if isinstance(s, dict) and s.get("type") != "base64" and isinstance(s.get("url"), str):
++        refs.append((s, "url"))
++
++
++def _is_remote(s: str) -> bool:
++    return s[:8].lower().startswith(("http://", "https://"))
++
++
++# the API routes find a scheme in any case (HTTPS://); chat and /generate keep their lower-case fast path unchanged
++_ANY_CASE = ("v1/messages", "v1/responses")
++_HTTP_ANY_CASE = re.compile(rb"[hH][tT][tT][pP]")
++
++
++async def inline(body_bytes: bytes, endpoint: str, fetcher_factory=Fetcher) -> bytes:
++    """The request body with every http(s) image replaced by a data URL; the body unchanged when there is none.
++    FetchRefused(reason) on any failure."""
++    if b"http" not in body_bytes and not (endpoint in _ANY_CASE and _HTTP_ANY_CASE.search(body_bytes)):
++        return body_bytes
++    try:
++        body = json.loads(body_bytes)
++    except (ValueError, RecursionError):  # RecursionError: nesting deeper than json allows
++        return body_bytes  # the servers answer the malformed body
++    if not isinstance(body, dict):
++        return body_bytes
++    refs = [(c, k) for c, k in _image_refs(body, endpoint) if _is_remote(c[k])]
++    if not refs:
++        return body_bytes
++    sem = asyncio.Semaphore(PARALLEL)
++    total = [0]
++
++    async def one(c, k):
++        async with sem:
++            b = await fetcher_factory().fetch(c[k])
++        total[0] += len(b)
++        if total[0] > MAX_REQ_BYTES:
++            raise FetchRefused("request_too_large")
++        sub = sniff(b)
++        if sub is None:
++            raise FetchRefused("not_an_image")
++        c[k] = f"data:image/{sub};base64," + base64.b64encode(b).decode("ascii")
++    tasks = [asyncio.ensure_future(one(c, k)) for c, k in refs]
++    try:
++        await asyncio.gather(*tasks)
++    except BaseException:
++        for t in tasks:
++            t.cancel()
++        await asyncio.gather(*tasks, return_exceptions=True)
++        raise
++    return json.dumps(body).encode()

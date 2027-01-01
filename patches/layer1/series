@@ -1,0 +1,6 @@
+0001-dsv41vl-DeepSeek-V4.1-Flash-1214-image-input-package.patch
+0002-dsv41-image-requests-image-pairs-and-a-first-token-f.patch
+0003-dsv41serve-image-requests-on-the-decode-host.patch
+0004-balancer-request-body-limit-image-URL-download-v1-me.patch
+0005-dsv41api-Responses-decompression-bound-clean-validat.patch
+0006-pd-tools-image-start-up-checks-in-fresh_pd.sh.patch
