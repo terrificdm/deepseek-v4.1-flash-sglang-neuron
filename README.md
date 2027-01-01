@@ -9,8 +9,8 @@
 > repository. We arranged them as a step-by-step tutorial for `DeepSeek-V4.1-Flash-1214`, wrapped the steps in
 > parameterized scripts and added our own measurements. No file of qingzwang/sglang-neuron or SGLang is copied here:
 > the scripts clone both at pinned commits. Details: [NOTICE](NOTICE), [PROVENANCE.md](PROVENANCE.md).
-> The optional image-input layer ([patches/01-vision](patches/01-vision/README.md)) is our own change on top of that
-> commit, shipped as patches.
+> The optional layer 1 ([patches/layer1](patches/layer1/README.md): image input, the Anthropic Messages and OpenAI
+> Responses APIs, and fixes) is our own change on top of that commit, shipped as patches.
 
 This tutorial serves [deepseek-ai/DeepSeek-V4.1-Flash-1214](https://huggingface.co/deepseek-ai/DeepSeek-V4.1-Flash-1214)
 on two **trn2.48xlarge** instances with SGLang and the sglang-neuron plugin, prefill and decode disaggregated: one
@@ -37,7 +37,7 @@ the site settings → build the node-local data → start the pair → send requ
 - [Step 8. Smoke test](#step-8-smoke-test)
 - [Step 9. Benchmark (AgentX)](#step-9-benchmark-agentx)
 - [Accuracy (optional)](#accuracy-optional)
-- [Image input (optional, layer 1)](#image-input-optional-layer-1)
+- [Layer 1: images, Messages and Responses](#layer-1-images-messages-and-responses)
 - [Stopping, restarting, recovery](#stopping-restarting-recovery)
 - [Limitations](#limitations)
 - [Future work](#future-work)
@@ -60,9 +60,11 @@ prefill ══ KV records over NIXL LIBFABRIC / EFA (device to device) ══> d
 - **Serving features**: `/v1/chat/completions` (streamed and not), structured `tool_calls` (parallel calls included),
   thinking with `reasoning_content`, `reasoning_effort`, 1,048,064-token context, prefix cache with a host tier
   (HiCache).
-- **Image input**: optional, with the patches of layer 1 ([Version layers](#version-layers)).
-- **Not supported yet** (details in [Limitations](#limitations)): structured output / JSON mode,
-  `tool_choice: "required"` or a named function, penalties / `logit_bias` / `n` > 1 / `logprobs`.
+- **Layer 1** ([Version layers](#version-layers)): image input (optional, off by default), and Anthropic's
+  `/v1/messages` and OpenAI's `/v1/responses` through the same balancer.
+- **Not supported yet** (details in [Limitations](#limitations)): structured output / JSON mode (a client-side way:
+  [Structured output (client side)](#structured-output-client-side)), `tool_choice: "required"` or a named function,
+  penalties / `logit_bias` / `n` > 1 / `logprobs`.
 
 Measured on DeepSeek-V4.1-Flash-1214 (AgentX, 3600 s a point, benchmark mode; [results/README.md](results/README.md)):
 
@@ -90,14 +92,14 @@ Time from two fresh instances to the first request, as measured:
 
 ## Version layers
 
-The tutorial is built in layers. Layer 0 is the plugin commit as published; each further layer is a set of patches
-on top of the previous one, applied with [scripts/apply_patches.sh](scripts/apply_patches.sh). You can stop at any
-layer. Changes per layer: [CHANGELOG.md](CHANGELOG.md).
+The tutorial has two layers. Layer 0 is the plugin commit as published; layer 1 is a set of patches on top of it,
+applied with [scripts/apply_patches.sh](scripts/apply_patches.sh). You can stop at layer 0. Changes per layer:
+[CHANGELOG.md](CHANGELOG.md).
 
 | Layer | What it adds | How to get it | Measured impact | Known limitations |
 |---|---|---|---|---|
 | 0 (`layer0-text`) | the text deployment of Steps 0-9: qingzwang/sglang-neuron `6b157ec` as published | Steps 0-9 | the tables of this README | [Limitations](#limitations) |
-| 1 (`layer1-vision`) | image input: preprocessing on the CPU, ViT and aligner on the prefill node's NeuronCores; off unless switched on | `apply_patches.sh 01-vision`, then `set_vision.sh on` ([patches/01-vision](patches/01-vision/README.md)) | text traffic with images on: AgentX c16 within 0.3 % of layer 0 with the same parser flags on throughput, TPOT and interactivity, TTFT mean +1.8 %; image TTFT +0.10 to +0.20 s at concurrency 1 | image throughput at concurrency 16 about 0.7 of text; slower tail in mixed traffic; one unexplained prefill restart in testing ([details](patches/01-vision/README.md#known-limitations)) |
+| 1 (`layer1`) | image input (preprocessing on the CPU, ViT and aligner on the prefill node's NeuronCores; off unless switched on); `/v1/messages` and `/v1/responses` through the balancer; two image requests computed together in the first-token step; a NaN/inf check before first-token sampling; validation errors without server paths | `apply_patches.sh layer1` (it also runs `set_api.sh on`), optionally `set_vision.sh on` ([Layer 1](#layer-1-images-messages-and-responses), [patches/layer1](patches/layer1/README.md)) | AgentX c16 text traffic, images off or on: within 0.4 % of layer 0 with the same parser flags on throughput, TPOT and interactivity, TTFT within 3.1 %; image TTFT +0.10 to +0.20 s at concurrency 1; image throughput at concurrency 16 0.82-0.89 of text | image answers decode more slowly; slower tail in mixed traffic; less prefill memory headroom with images on; a one-token answer can be empty; strict validation in newer SDKs fails ([details](patches/layer1/README.md#known-limitations)) |
 
 ## Prerequisites
 
@@ -455,6 +457,97 @@ print(r.choices[0].message.reasoning_content)   # thinking (SGLang's extra field
 print(r.choices[0].message.content)             # answer
 ```
 
+### Structured output (client side)
+
+The servers do not constrain the output: `response_format` with a JSON schema, `tool_choice: "required"` and a named
+function return 400 ([Limitations](#limitations)). The client can get the same result with a check and a retry:
+
+- **JSON that matches a schema**: put the JSON schema of a pydantic model into the system prompt, ask for the JSON
+  only, validate the reply (without a code fence if the model added one) and, when it fails, send the reply and the
+  validation error back and ask again (at most 3 tries).
+- **A tool call that must happen**: send `tool_choice: "auto"` with a system prompt that says one of the tools must
+  be called; when the reply has no `tool_calls`, add a user message that asks for the tool call and send again (at
+  most 3 tries).
+
+The two functions below need only the `openai` package (pydantic comes with it):
+
+```python
+import json
+import re
+
+from openai import OpenAI
+from pydantic import BaseModel, ValidationError
+
+MAX_ATTEMPTS = 3
+FENCE = re.compile(r"^\s*`{3}[a-zA-Z]*\s*\n(.*?)\n\s*`{3}\s*$", re.DOTALL)  # a reply wrapped in a code fence
+
+
+def ask_json(client: OpenAI, model: str, schema: type[BaseModel], prompt: str):
+    """Returns (an instance of schema, or None after MAX_ATTEMPTS failed tries; the number of tries used)."""
+    messages = [
+        {"role": "system", "content": "Reply with one JSON object that matches this JSON schema and nothing else "
+                                      "(no explanation):\n" + json.dumps(schema.model_json_schema())},
+        {"role": "user", "content": prompt},
+    ]
+    for attempt in range(1, MAX_ATTEMPTS + 1):
+        r = client.chat.completions.create(model=model, messages=messages, max_tokens=1024)
+        text = r.choices[0].message.content or ""
+        fenced = FENCE.match(text)
+        try:
+            return schema.model_validate_json(fenced.group(1) if fenced else text), attempt
+        except ValidationError as e:
+            messages += [{"role": "assistant", "content": text},
+                         {"role": "user", "content": f"That reply does not match the schema:\n{e}\n"
+                                                      "Reply again with only the corrected JSON object."}]
+    return None, MAX_ATTEMPTS
+
+
+def ask_tool_call(client: OpenAI, model: str, tools: list, prompt: str):
+    """Returns (the tool calls of the reply, or None after MAX_ATTEMPTS tries without one; the number of tries)."""
+    messages = [
+        {"role": "system", "content": "You must call one of the tools below. Do not answer directly."},
+        {"role": "user", "content": prompt},
+    ]
+    for attempt in range(1, MAX_ATTEMPTS + 1):
+        r = client.chat.completions.create(model=model, messages=messages, tools=tools, tool_choice="auto",
+                                           max_tokens=1024)
+        message = r.choices[0].message
+        if message.tool_calls:
+            return message.tool_calls, attempt
+        messages += [{"role": "assistant", "content": message.content or ""},
+                     {"role": "user", "content": "Please call one of the tools."}]
+    return None, MAX_ATTEMPTS
+```
+
+Used like this (the first case of each part of the script):
+
+```python
+class Person(BaseModel):
+    name: str
+    age: int
+    city: str
+
+
+client = OpenAI(base_url="http://127.0.0.1:8000/v1", api_key="EMPTY")   # the servers check no key
+person, tries = ask_json(client, "deepseek-ai/DeepSeek-V4.1-Flash", Person,
+                         "Extract the person: Maria Lopez is a 34-year-old architect who lives in Madrid.")
+calls, tries = ask_tool_call(client, "deepseek-ai/DeepSeek-V4.1-Flash", TOOLS, "What is the weather like in Paris today?")
+```
+
+`TOOLS` is the list of the three tools of the script (`get_weather`, `get_local_time`, `convert_currency`), in the
+format of the tool-call example above.
+
+[scripts/structured_output_example.py](scripts/structured_output_example.py) contains these functions and 10 built-in
+cases for each technique. With `U` from above, in the venv of the Python example:
+
+```bash
+~/openai-venv/bin/python scripts/structured_output_example.py --url $U --out /mnt/nvme/dsv41/results/structured.json
+```
+
+It prints one line per case and ends with `STRUCTURED_OK` when every case succeeded within 3 tries. Measured once
+through the balancer (layer 1, images on, `/v1/chat/completions`): JSON 10/10 and tool call 10/10, every case on the
+first try. The same technique works over `/v1/messages` and `/v1/responses` (layer 1); we ran it only over chat.
+
 ## Step 8. Smoke test
 
 **Decode node**, with the pair from Step 6 (real acceptance) and `U` from Step 7:
@@ -552,30 +645,94 @@ Ours (1214): GSM8K 96.89, MMLU-Pro 84.40, AIME greedy 73.33, AIME ×8 72.08. Pub
 build: GSM8K 97.12, MMLU-Pro 85.40, AIME ×8 pooled 74.03. The MMLU-Pro questions need not be the same as the published
 ones, and AIME varies between runs. Expected md5 of the data and details: [results/README.md, section 5](results/README.md#5-accuracy-1214).
 
-## Image input (optional, layer 1)
+## Layer 1: images, Messages and Responses
 
-Layer 1 adds image input (OpenAI `image_url` parts, `/generate` with `image_data`), split as on GPUs: the image
-preprocessing runs on the CPU in both nodes' tokenizers, the ViT and the aligner run on the prefill node's NeuronCores.
-It is off unless switched on, so there are two ways to run layer 1:
+Layer 1 is six patches on the plugin commit ([patches/layer1](patches/layer1/README.md)). It adds:
 
-- **Text only** (`set_vision.sh off`, or layer 0): no image module is loaded; text behaviour and performance as
-  layer 0 (AgentX c16 with images off: 567.90 tok/s, TPOT p50 9.83 ms, TTFT mean 0.886 s, p90 1.529 s); a chat message
-  with `image_url` returns 400.
-- **With images** (`set_vision.sh on`): both nodes get `DSV41_VL=1` and the launch flags `--enable-multimodal
-  --image-processor-backend pil --limit-mm-data-per-request {"image":64}`, the balancer `DSV41_BAL_FETCH_IMAGES=1`.
-  Text-only traffic keeps its performance (567.22 tok/s, TPOT 9.83 ms, TTFT mean 0.896 s, p90 1.536 s). Under heavy
-  image traffic image requests reach about 0.7 of the throughput of text requests of the same length.
+- **Image input**, optional and off by default: OpenAI `image_url` parts, Anthropic `image` blocks, Responses
+  `input_image` parts and `/generate` with `image_data`. The image preprocessing runs on the CPU in both nodes'
+  tokenizers, the ViT and the aligner on the prefill node's NeuronCores. Two image requests are computed together in
+  the prefill's first-token step, as two text requests already are.
+- **Anthropic Messages and OpenAI Responses**: `/v1/messages` (and `/v1/messages/count_tokens`) and `/v1/responses`
+  through the same balancer, on as soon as the patches are applied. The balancer passes each request to SGLang's own
+  handler for the protocol on both nodes, adding the same disaggregation fields as for chat; SGLang turns the request
+  into a chat prompt with the same encoder, so the prompt, the parsing of thinking and tool calls and the event
+  formats are those of SGLang on GPUs. Clients that speak only one of these protocols (the `anthropic` and `openai`
+  SDKs, coding agents that use the Anthropic protocol) can use the deployment directly.
+- **Changes for every request**: the prefill checks the first-token logits before sampling, and a NaN or inf fails
+  that request with HTTP 5xx while the server keeps serving; validation errors no longer carry server file paths or
+  the routing fields the balancer adds; with images on, image URLs other than data URLs are refused in front of the
+  chat renderer with one message.
 
-**Both nodes**, with the pair stopped (`bash scripts/stop_pd.sh` on the decode node):
+With images off, text requests compute the same tokens as on layer 0 and the start compiles the same device programs
+(prefill 69, decode 18 on empty caches); the two APIs add no device program.
+
+### Apply the patches
+
+After [Step 3](#step-3-install-the-software) and [Step 4](#step-4-ssh-between-the-nodes-and-pdenv), or on a running
+layer-0 deployment. **Decode node**: stop the pair if it runs (`bash scripts/stop_pd.sh`). **Both nodes**:
 
 ```bash
-cd ~/deepseek-v4.1-flash-sglang-neuron
-bash scripts/apply_patches.sh 01-vision    # APPLY_OK 01-vision
-bash scripts/set_vision.sh on              # VISION_ON ... (md5 ...): the same md5 on both nodes
+cd ~/deepseek-v4.1-flash-sglang-neuron && git pull
+bash scripts/apply_patches.sh layer1     # API_ON ... (md5 ...), then APPLY_OK layer1 (tree 6b4bf48c...)
 ```
 
-Then start the pair as in Step 6 (`bash scripts/start_pd.sh serve`). The first start after the patches compiles again
-(22.0 minutes to ready on empty caches; a later restart 14.0 minutes). A request (`U`, `M` as in Step 7):
+[scripts/apply_patches.sh](scripts/apply_patches.sh) checks that the checkout is on layer 0 and unmodified, creates
+the local branch `tutorial/layer1`, applies the patches with `git am` and checks the resulting tree. Then it runs
+[scripts/set_api.sh](scripts/set_api.sh) `on`, which the two APIs need:
+
+- SGLang's Responses code imports names that are in `openai` 2.8.0 (the version SGLang pins), while the plugin's venv
+  script installs 2.6.1; without 2.8.0 SGLang skips the API at start (log line `OpenAI Responses API (/v1/responses)
+  disabled: ... ImportError ...`). `set_api.sh on` downloads the openai 2.8.0 wheel once, refuses it unless its
+  sha256 is `OPENAI_WHEEL_SHA256` of [config/versions.env](config/versions.env) (the value PyPI publishes), installs
+  it with `--no-deps --no-index --require-hashes` into a staging directory, checks every file against the wheel's file
+  list and only then renames the directory to `/mnt/nvme/dsv41/openai_pkg`. The serving venv is not changed.
+- It writes two lines into `pd.env`:
+
+  ```bash
+  DSV41_EXTRA_PYTHONPATH=/mnt/nvme/dsv41/openai_pkg   # the servers import openai 2.8.0 from here
+  DSV41_API_RESPONSES_GUARD=1                         # a 16 MiB limit on reasoning.encrypted_content per request
+  ```
+
+  The plugin's `node_env.sh` adds `DSV41_EXTRA_PYTHONPATH` to the servers' import path, so only processes started
+  through the plugin's scripts see the package. SGLang decompresses `reasoning.encrypted_content` of a Responses
+  request without a size limit; with the second line the nodes stop at 16 MiB per request.
+- The md5 of `pd.env` that it prints must be the same on both nodes.
+
+**Decode node**: start the pair as in Step 6 (`nohup bash scripts/start_pd.sh serve > /dev/null 2>&1 &`), then check
+the decode log (on the prefill node the same in `/mnt/nvme/dsv41/prefill/logs/pf_serve.log`):
+
+```bash
+grep -c 'API_RESPONSES_GUARD on' /mnt/nvme/dsv41/decode/logs/dec_serve.log                 # 1 or more
+grep -c 'Responses API (/v1/responses) disabled' /mnt/nvme/dsv41/decode/logs/dec_serve.log  # 0
+```
+
+The prefill saves each request whose first-token logits are not finite under `DSV41_PF_NONFINITE_DIR` (default
+`/mnt/nvme/dsv41/prefill/nonfinite`): the prompt token ids, the logits and the call's facts, no image pixels, at most
+32 cases a process. The files can be deleted at any time; `DSV41_PF_NONFINITE_DIR=off` in `pd.env` keeps only the log
+line `DSV41_NONFINITE_LOGITS`.
+
+### Images on or off
+
+Layer 1 serves text only until images are switched on:
+
+- **Images off** (after `apply_patches.sh layer1`, or `set_vision.sh off`): no image module is loaded; a chat message
+  with an `image_url` part returns 400; text requests as on layer 0, plus the two APIs.
+- **Images on**: **both nodes**, pair stopped:
+
+  ```bash
+  bash scripts/set_vision.sh on      # VISION_ON ... (md5 ...): the same md5 on both nodes
+  ```
+
+  [scripts/set_vision.sh](scripts/set_vision.sh) writes `DSV41_VL=1`, `DSV41_BAL_FETCH_IMAGES=1` (the balancer
+  downloads `http(s)` image URLs once and inlines them), the launch flags `--enable-multimodal
+  --image-processor-backend pil --limit-mm-data-per-request {"image":64}` in `EXTRA`, and
+  `SGLANG_WARMUP_TIMEOUT=3600`. Then start the pair as in Step 6. The first start on empty compile caches took 26.3
+  minutes to `FRESH_PD_READY` (up to 36 minutes in other runs) and a restart 15.5 minutes; SGLang's default warm-up
+  limit of 1800 s would stop the prefill, hence the last setting. The start log shows `VL_TOKCHECK prefill <digest>`
+  and `VL_TOKCHECK decode <digest>` (equal), then `VL_STARTUP_TTFT large|medium|small <seconds>`.
+
+A request with an image (`U`, `M` as in Step 7):
 
 ```bash
 IMG=$(base64 -w0 /path/to/picture.jpg)
@@ -585,9 +742,239 @@ curl -s $U/v1/chat/completions -H 'Content-Type: application/json' -d '{"model":
     {"type": "text", "text": "What is in this picture? Answer in one sentence."}]}]}'
 ```
 
-What the patches change, the request limits, the verification, all measurements, the limitations, and how to switch
-off or go back: [patches/01-vision/README.md](patches/01-vision/README.md). Results: [results/README.md, section
-9](results/README.md#9-image-input-layer-1).
+- An `https://` URL in `image_url.url` also works through the balancer, which downloads it. Other sources (`file://`,
+  `ftp://`, a local path) are refused with 400 `only inline images are accepted in chat, messages and responses
+  requests (...)`.
+- Several images in one message, images in earlier turns, thinking and tool calls work together with images. Native
+  `/generate`: `"image_data": ["<data URL or base64>"]` and one `<｜deepseek_image｜>` placeholder per image in the
+  prompt text.
+- Limits per image and per request: [patches/layer1/README.md, Request limits](patches/layer1/README.md#request-limits).
+
+### Anthropic Messages (`/v1/messages`)
+
+The examples use `U` and `M` from Step 7. The SDK examples run in a venv with both SDKs
+(`~/openai-venv/bin/pip install anthropic openai`; tested with the anthropic SDK 2.25.0 and the openai SDK 3.76.1).
+
+**A message** (`max_tokens` is required; add `"stream": true` to stream):
+
+```bash
+curl -s $U/v1/messages -H 'Content-Type: application/json' -d '{"model": "'$M'", "max_tokens": 64, "temperature": 0,
+  "messages": [{"role": "user", "content": "What is the capital of France? Answer in one word."}]}'
+```
+
+Measured: one `text` block `Paris`, `stop_reason` `end_turn`, `usage.input_tokens` 16 (the prompt length of the same
+question over chat). The answer is in `content` as `text` blocks; `stop_reason` is `end_turn`, `max_tokens` or
+`tool_use`. Streamed, the events are `message_start`, `content_block_start` / `content_block_delta` /
+`content_block_stop`, `message_delta` and `message_stop`, as from Anthropic's API; there are no `ping` events.
+
+**Thinking** (off by default, as for chat): `"thinking": {"type": "enabled", "budget_tokens": 2048}` (the API requires
+`budget_tokens` ≥ 1024; it is not enforced) or `{"type": "adaptive"}`. The reasoning comes back as a `thinking`
+block before the `text` block:
+
+```bash
+curl -s $U/v1/messages -H 'Content-Type: application/json' -d '{"model": "'$M'", "max_tokens": 4096, "temperature": 0,
+  "thinking": {"type": "enabled", "budget_tokens": 2048},
+  "messages": [{"role": "user", "content": "What is 17 + 26? Answer with just the number."}]}'
+```
+
+Measured: a `thinking` block of 37 characters, then the `text` block `43`. The `thinking` blocks have no `signature`
+(SGLang leaves it out); send them back unchanged in the history. `output_config.effort` alone does not turn thinking
+on; with thinking on it sets the effort tier.
+
+**Tools** (Anthropic format: `input_schema`; several calls in one turn are several `tool_use` blocks):
+
+```bash
+curl -s $U/v1/messages -H 'Content-Type: application/json' -d '{"model": "'$M'", "max_tokens": 1024, "temperature": 0,
+  "messages": [{"role": "user", "content": "What is the weather in Beijing and in Shanghai right now, and what time is it in Tokyo? Use the tools; call them all at once."}],
+  "tools": [
+    {"name": "get_weather", "description": "Get the current weather of a city.",
+     "input_schema": {"type": "object", "properties": {"city": {"type": "string"}, "unit": {"type": "string", "enum": ["celsius", "fahrenheit"]}}, "required": ["city"]}},
+    {"name": "get_local_time", "description": "Get the current local time of a city.",
+     "input_schema": {"type": "object", "properties": {"city": {"type": "string"}}, "required": ["city"]}}]}'
+```
+
+Measured: three `tool_use` blocks (`get_weather` twice, `get_local_time`), `stop_reason` `tool_use`. Send the next
+turn with the assistant message holding all its content blocks unchanged (`thinking`, `tool_use`), then a user
+message with one `tool_result` block per `tool_use` (`tool_use_id`, `content` as a string); measured, the next answer
+used all three results. An agent loop with thinking on and two tool calls that each need the previous result ended
+after three turns with a final answer, the earlier `thinking` blocks sent back each turn.
+
+**Images** (images on): an `image` block with a `base64` source, or a `url` source that the balancer downloads:
+
+```bash
+IMG=$(base64 -w0 /path/to/picture.jpg)
+curl -s $U/v1/messages -H 'Content-Type: application/json' -d '{"model": "'$M'", "max_tokens": 256,
+  "messages": [{"role": "user", "content": [
+    {"type": "image", "source": {"type": "base64", "media_type": "image/jpeg", "data": "'$IMG'"}},
+    {"type": "text", "text": "What is in this picture? Answer in one sentence."}]}]}'
+```
+
+Images inside a user message's `tool_result` work too. Images in places where SGLang would drop them (in `system`, in
+a system message, in an assistant message's `tool_result`, nested deeper, a `file` source) are refused with 400
+`image not deliverable: <where>`.
+
+**Python** (`anthropic`; this SDK version has no `temperature` argument, so it goes into `extra_body`):
+
+```python
+import anthropic
+
+client = anthropic.Anthropic(base_url="http://127.0.0.1:8000", api_key="EMPTY")   # the servers check no key
+m = client.messages.create(
+    model="deepseek-ai/DeepSeek-V4.1-Flash", max_tokens=4096, extra_body={"temperature": 0},
+    thinking={"type": "enabled", "budget_tokens": 2048},
+    messages=[{"role": "user", "content": "What is 17 + 26? Answer with just the number."}])
+for block in m.content:
+    print(block.type, block.thinking if block.type == "thinking" else block.text)
+
+with client.messages.stream(model="deepseek-ai/DeepSeek-V4.1-Flash", max_tokens=64,
+                            messages=[{"role": "user", "content": "Name three rivers in China."}]) as stream:
+    for text in stream.text_stream:
+        print(text, end="", flush=True)
+```
+
+`/v1/messages/count_tokens` returns `{"input_tokens": N}` for the same body without `max_tokens`; in the four cases
+we checked, N was the chat prompt length of the same conversation.
+
+### OpenAI Responses (`/v1/responses`)
+
+**A response** (`input` is a string or a list of items; add `"stream": true` to stream):
+
+```bash
+curl -s $U/v1/responses -H 'Content-Type: application/json' -d '{"model": "'$M'", "max_output_tokens": 66,
+  "temperature": 0, "input": "What is the capital of France? Answer in one word."}'
+```
+
+Measured: `status` `completed`, one `message` item whose `output_text` is `Paris`, `usage.input_tokens` 16. The
+answer is the `output_text` of the `message` item in `output`; `status` is `completed`, `incomplete` (output limit
+reached) or `failed`. `max_output_tokens` counts two tokens more than chat's `max_tokens` (66 here allows 64
+generated tokens). Streamed, `response.created` and `response.in_progress` come first, then the events of each
+output item, then `response.completed`. The `model` field must be `deepseek-ai/DeepSeek-V4.1-Flash` or left out
+(another name returns 404).
+
+**Reasoning**: a `reasoning` object turns thinking on (`effort` defaults to `medium`, the server's 75; `"effort":
+"none"` keeps it off). The reasoning comes back as a `reasoning` item before the `message` item, its text in
+`content[].text` (type `reasoning_text`), also in `summary` when `"summary": "auto"` is asked:
+
+```bash
+curl -s $U/v1/responses -H 'Content-Type: application/json' -d '{"model": "'$M'", "max_output_tokens": 4096,
+  "temperature": 0, "reasoning": {"effort": "high"}, "input": "What is 17 + 26? Answer with just the number."}'
+```
+
+Measured: a `reasoning` item of 37 characters, then the `message` item `43`.
+
+**Function tools** (Responses format: `name` and `parameters` at the top level of each tool):
+
+```bash
+curl -s $U/v1/responses -H 'Content-Type: application/json' -d '{"model": "'$M'", "max_output_tokens": 1026,
+  "temperature": 0,
+  "input": "What is the weather in Beijing and in Shanghai right now, and what time is it in Tokyo? Use the tools; call them all at once.",
+  "tools": [
+    {"type": "function", "name": "get_weather", "description": "Get the current weather of a city.",
+     "parameters": {"type": "object", "properties": {"city": {"type": "string"}, "unit": {"type": "string", "enum": ["celsius", "fahrenheit"]}}, "required": ["city"]}},
+    {"type": "function", "name": "get_local_time", "description": "Get the current local time of a city.",
+     "parameters": {"type": "object", "properties": {"city": {"type": "string"}}, "required": ["city"]}}]}'
+```
+
+Measured: three `function_call` items (`get_weather` twice, `get_local_time`) and no `message` item. With tools in
+the request, SGLang holds back the answer text until a tool call appears or the response ends (streamed, the text
+then arrives at once, not token by token).
+
+**Multi-turn without server state**: the server stores nothing (`store` is accepted and ignored;
+`previous_response_id` and `background` return 400, and so do `GET /v1/responses/{id}` and its `cancel`, with
+`Response store is disabled. ...`). Send the whole conversation every turn: the earlier `input` items, the `output`
+items of the last response as they came (`reasoning`, `function_call`, `message`), then one `{"type":
+"function_call_output", "call_id": "<the call's call_id>", "output": "<result as a string>"}` per call. Measured: the
+tool conversation above, replayed this way with the three results, ended `completed` with an answer from all three.
+
+**Images** (images on): an `input_image` part with `image_url` as a data URL or an `http(s)` URL that the balancer
+downloads:
+
+```bash
+curl -s $U/v1/responses -H 'Content-Type: application/json' -d '{"model": "'$M'", "max_output_tokens": 258,
+  "input": [{"type": "message", "role": "user", "content": [
+    {"type": "input_image", "image_url": "data:image/jpeg;base64,'$IMG'"},
+    {"type": "input_text", "text": "What is in this picture? Answer in one sentence."}]}]}'
+```
+
+An `input_image` with only a `file_id`, or an image in a `system` or `developer` message or in a tool output, is
+refused with 400 `image not deliverable: <where>`.
+
+**Python** (`openai`):
+
+```python
+from openai import OpenAI
+
+client = OpenAI(base_url="http://127.0.0.1:8000/v1", api_key="EMPTY")   # the servers check no key
+r = client.responses.create(
+    model="deepseek-ai/DeepSeek-V4.1-Flash", max_output_tokens=4096, temperature=0,
+    reasoning={"effort": "high"}, input="What is 17 + 26? Answer with just the number.")
+print([item.type for item in r.output])   # ['reasoning', 'message']
+print(r.output_text)
+
+stream = client.responses.create(model="deepseek-ai/DeepSeek-V4.1-Flash", max_output_tokens=66, stream=True,
+                                 input="Name three rivers in China.")
+for event in stream:
+    if event.type == "response.output_text.delta":
+        print(event.delta, end="", flush=True)
+```
+
+### Behaviour compared with chat
+
+The defaults are SGLang's, the same as on GPUs; this deployment changes none of them.
+
+| | chat | messages | responses |
+|---|---|---|---|
+| thinking when nothing is set | off | off | off |
+| turn thinking on | `chat_template_kwargs.thinking: true`, or any `reasoning_effort` other than `none` | `thinking.type: enabled` (`budget_tokens` ≥ 1024, not enforced) or `adaptive` | a `reasoning` object (`effort` default `medium` = 75) |
+| effort without turning thinking on | top-level `reasoning_effort` turns thinking on | `output_config.effort` does **not** turn thinking on and is not rendered | `reasoning.effort` turns thinking on |
+| output limit | `max_tokens` / `max_completion_tokens`, optional | `max_tokens`, required | `max_output_tokens` − 2, optional |
+| temperature when not set | 1.0 (1214 has no `generation_config.json`) | 1.0 | 0.7 |
+| model name | not checked | not checked; echoed | `deepseek-ai/DeepSeek-V4.1-Flash` or left out; otherwise 404 |
+| API key | none on this deployment; with `--api-key` only `Authorization: Bearer` | the same; `x-api-key` is neither checked nor forwarded | the same |
+| server-side state | none | none | none (`store` ignored; `previous_response_id`, `background` 400) |
+| stop reason | `stop` / `length` / `tool_calls` | `end_turn` / `max_tokens` / `tool_use`; a matched `stop_sequences` entry reports `end_turn` | `completed` / `incomplete` / `failed` |
+| last message from the assistant | rendered as a user turn (without `continue_final_message`) | the same: not Anthropic's prefill continuation | the same |
+| streaming with tools | token by token | token by token | answer text held until a tool call or the end |
+
+### Measured impact
+
+AgentX c16, 3600 s, benchmark mode (as Step 9), text-only traffic:
+
+| Configuration | Output tok/s | TPOT p50 (ms) | Interactivity p50 | TTFT mean (s) | TTFT p90 (s) | Client errors |
+|---|---:|---:|---:|---:|---:|---:|
+| Layer 0, no parser flags (the table of Step 9) | 567.70 | 9.89 | 101.13 | 0.856 | 1.501 | 0 |
+| Layer 0 with the parser flags | 569.27 | 9.82 | 101.81 | 0.883 | 1.566 | 1 |
+| Layer 1, images off | 568.12 | 9.85 | 101.48 | 0.874 | 1.519 | 3 |
+| Layer 1, images on | 567.87 | 9.82 | 101.84 | 0.887 | 1.578 | 0 |
+
+The client errors are warm-up requests with an empty one-token answer ([Limitations](#limitations)). Image requests
+(one new image and a short question, through the balancer; the text requests have the same prompt length):
+
+| | Large 1302×1302 (994 image tokens) | Medium 1024×768 (496) | Small 544×544 (184) |
+|---|---:|---:|---:|
+| TTFT p50 at concurrency 1, image / text (s) | 0.503 / 0.303 | 0.428 / 0.292 | 0.384 / 0.283 |
+| Requests/s at concurrency 16, image / text (64 output tokens) | 3.80 / 4.64 (0.82) | 4.22 / 4.82 (0.88) | 4.54 / 5.09 (0.89) |
+| TPOT p50 at concurrency 16, image / text (ms) | 15.1 / 12.4 | 15.1 / 12.2 | 15.6 / 12.3 |
+| TTFT p90 at concurrency 16, image / text (s) | 3.27 / 2.80 | 2.95 / 2.71 | 2.65 / 2.53 |
+
+- Accuracy with images on (200-question subsets, no thinking, greedy): DocVQA ANLS 0.964 (0.037 without the images),
+  MMMU-Pro 0.585 (0.355 without the images; 0.77 with thinking); GSM8K 1279 of 1319.
+- The two APIs at concurrency 1 against chat: TTFT median 0.295 s (messages) and 0.294 s (responses) against 0.294 s,
+  decode speed median 64.5 and 64.3 tok/s against 64.2; GSM8K (1,319) 1274 over chat, 1276 over messages, 1277 over
+  responses.
+- All measurements: [results/README.md, section 9](results/README.md#9-layer-1).
+
+### Switch off or go back
+
+| Goal | Both nodes | Then |
+|---|---|---|
+| Text only, layer-1 code | `bash scripts/set_vision.sh off` | restart the pair |
+| Layer-1 code without `/v1/responses` | `bash scripts/set_api.sh off` (removes the two lines; the directory moves to `openai_pkg.off`) | restart the pair |
+| Back to layer 0 | `bash scripts/set_vision.sh off && bash scripts/apply_patches.sh --revert` (`--revert` runs `set_api.sh off` itself) | restart the pair (the programs compile again) |
+| Check the layer | `bash scripts/apply_patches.sh --status` | |
+
+What the patches change, the request limits, the verification, all measurements and the limitations:
+[patches/layer1/README.md](patches/layer1/README.md).
 
 ## Stopping, restarting, recovery
 
@@ -605,22 +992,41 @@ paths).
 
 ## Limitations
 
-- **Image input needs layer 1** ([Image input](#image-input-optional-layer-1)). On layer 0, and on layer 1 with
-  images off, a chat message with an `image_url` part returns HTTP 400 ("Model only supports text input"), and the
-  native `/generate` endpoint accepts `image_data` and returns 200 but **drops the image silently** (the output and the
-  prompt token count are the same as without the image). With images on, both use the image.
-- **Image input, layer 1** ([details](patches/01-vision/README.md#known-limitations)): at concurrency 16 with every
-  request carrying an image, throughput is 0.67-0.70 of text requests of the same length; with one image request
-  every 5 s next to AgentX c16, TTFT p90 rose from 1.536 s to 1.754 s; inline images only at the nodes (URLs are
-  fetched by the balancer, public addresses only); at most 64 images and 128,000,000 pixels a request; no video or
-  audio. In testing the prefill restarted once after NaN/inf logits at first-token sampling (5,079 requests got 502,
-  not reproduced in 58,067 later requests): clients should retry on 502.
-- With the reasoning parser and thinking on, an answer of exactly one generated token can come back empty (the token
-  is `</think>`) or as "�" (half of a multi-byte character). The benchmark client counted 1-2 such warm-up requests
-  as errors in the layer-1 AgentX runs.
+- **Image input needs layer 1 with images on** ([Layer 1](#layer-1-images-messages-and-responses)). On layer 0, and
+  on layer 1 with images off, a chat message with an `image_url` part returns HTTP 400 ("Model only supports text
+  input"), and the native `/generate` endpoint accepts `image_data` and returns 200 but **drops the image silently**
+  (the output and the prompt token count are the same as without the image). With images on, both use the image.
+- **Image input** ([details](patches/layer1/README.md#known-limitations)): at concurrency 16 with every request
+  carrying an image, throughput is 0.82-0.89 of text requests of the same length and TPOT 22-27 % higher (image
+  answers have a lower speculative acceptance length, 2.53 against 2.94-3.18 for text, a property of the model); with
+  one image request every 5 s next to AgentX c16, TTFT p90 rose from 1.563 s to 1.746 s; with images on the prefill
+  uses 23.0-23.4 GiB of the 24 GiB of each logical core (less than the 1 GiB of headroom we aim for; no test ran out
+  of memory); a start on empty compile caches takes 26-36 minutes (`set_vision.sh on` sets
+  `SGLANG_WARMUP_TIMEOUT=3600`); inline images only at the nodes (`http(s)` URLs are fetched by the balancer, public
+  addresses only); at most 64 images and 128,000,000 pixels a request. Video and audio are outside the model: the
+  model itself takes only text and image input (the 1214 model card's task type is image-text-to-text; its
+  configuration and chat template have only an image placeholder).
+- **NaN/inf logits at first-token sampling** were seen twice in our tests, with no known cause; replays of the same
+  traffic did not reproduce them. On layer 1 the prefill checks the logits before it samples: such a request fails
+  with HTTP 5xx (two requests computed together both fail), the server keeps serving, and the case is saved under
+  `DSV41_PF_NONFINITE_DIR` (default `/mnt/nvme/dsv41/prefill/nonfinite`; see [Layer 1](#layer-1-images-messages-and-responses)).
+  Clients should retry on 5xx. Layer 0 has no such check: the same event stops the prefill's scheduler (about 3
+  minutes until it served again in our tests, and 5,079 requests answered HTTP 502).
+- With the parser flags of Step 4, an answer whose only generated token is `</think>`, the first part of a multi-byte
+  character or `\n\n` comes back empty (no `content`, no `reasoning_content`, `finish_reason` `length`), with thinking
+  on or off, streamed or not; SGLang on GPUs answers the same way. Benchmark clients such as aiperf count it as an
+  error: 0-3 warm-up requests of each AgentX hour with the flags. A client that asks for very few tokens should treat
+  an empty answer with `finish_reason: "length"` as cut off and ask again with a larger `max_tokens`.
+- **Strict validation in newer SDKs fails** on some answers, as with SGLang on GPUs: the openai SDK 3.76.1's
+  `ChatCompletion.model_validate` on a non-streamed chat answer (SGLang's `metadata.weight_versions` is a list; its
+  `model_dump()` prints a serializer warning), and the anthropic SDK 2.25.0's `Message.model_validate` on a
+  non-streamed Messages answer with thinking on (the `thinking` block has no `signature`). The usual SDK calls
+  (`create`, streaming, reading the fields, `model_dump()`) work: 8 such uses raised no error and lost no field.
 - **No structured output / JSON mode**: `response_format` with a JSON schema returns 400 ("constrained generation ...
   not applied by the Neuron device sampler"), and so do `tool_choice: "required"` and a named function in
-  `tool_choice`. `tool_choice: "auto"` (the default) works.
+  `tool_choice`. `tool_choice: "auto"` (the default) works. On layer 1 the same holds for `/v1/messages`
+  (`output_config.format`, `tool_choice` `any` or `tool`) and `/v1/responses` (`text.format`, `tool_choice`
+  `required` or a function). A client-side way: [Structured output (client side)](#structured-output-client-side).
 - `parallel_tool_calls: false` is not enforced. An assistant message with an empty `"tool_calls": []` in the history
   returns 400: leave the field out instead.
 - **Sampling parameters**: `temperature`, `top_p`, `top_k` up to 256, `min_p`, `seed` and `stop` work;
@@ -631,8 +1037,29 @@ paths).
 - **16 concurrent decoding requests** per decode node (16 slots); more requests wait for a free slot, which shows as
   TTFT.
 - **1 prefill + 1 decode only**: other layouts (more nodes, one node) are not covered by this tutorial.
-- Through the balancer: `/v1/chat/completions`, `/generate` and `/v1/models` were tested; `/v1/responses` and
-  `/v1/messages` return 404.
+- Through the balancer: `/v1/chat/completions`, `/generate` and `/v1/models` were tested on both layers;
+  `/v1/messages`, `/v1/messages/count_tokens` and `/v1/responses` need layer 1
+  ([Layer 1](#layer-1-images-messages-and-responses)).
+- **Messages and Responses** ([details](patches/layer1/README.md#known-limitations)):
+  - Defaults and behaviour that differ from chat (all as in SGLang on GPUs): see
+    [Behaviour compared with chat](#behaviour-compared-with-chat). Anthropic's `tool_result.is_error` is not passed
+    to the model; `count_tokens` counts each image as one token.
+  - Images that SGLang would drop silently (in `system`, in system or developer messages, in an assistant message's
+    `tool_result`, in tool outputs, nested deeper, without a URL or data) are refused with 400 `image not deliverable:
+    <where>`. SGLang on GPUs drops them without an error.
+  - No server-side Responses state: `previous_response_id`, `background`, `GET /v1/responses/{id}` and `cancel`
+    return 400 (SGLang keeps no response store in PD mode).
+  - `reasoning.encrypted_content` is decompressed up to 16 MiB per request (`DSV41_API_RESPONSES_GUARD=1`; SGLang
+    has no limit). This is a product limit, not a bound derived from the context length. Over it the request returns
+    400 `reasoning.encrypted_content decodes to more than 16777216 bytes in one request`, a streamed request too
+    (as JSON, before any event). An `encrypted_content` with SGLang's prefix that does not decompress fails the whole
+    request with 400 `invalid reasoning.encrypted_content compression ...` (measured: `... Error -3 while
+    decompressing data: incorrect data check`); SGLang on GPUs skips that item. Blobs that the server produced and
+    the client sends back unchanged are not affected.
+  - A streamed Responses request that ends with `response.failed` is not retried by the balancer. Measured: a
+    streamed request that the nodes refuse (a `text.format` they do not support, an inline image that fails the
+    image checks) answers HTTP 200 with `response.created`, `response.in_progress`, `response.failed`; one with an
+    image URL that the balancer refuses answers HTTP 400 with a JSON body, not an event stream.
 - With real acceptance the decode runs at depth 1; the queued launches of the benchmark mode (depth 2) need synthetic
   acceptance (plugin README, "Decode v2", "Known issues").
 - A request's output depends on the other requests decoded in the same step (they take part in the expert selection),
@@ -642,14 +1069,25 @@ paths).
 
 ## Future work
 
-- **Image requests in the paired first-token step** (layer 1): today text requests are computed two at a time in the
-  prefill's first-token call and image requests one at a time, which is the main reason image throughput at
-  concurrency 16 is about 0.7 of text. Pairing image requests needs paired variants of the image programs; the
-  expected gain is image throughput close to that of text requests of the same length. Part of the gap stays: image
-  answers have a lower speculative acceptance length (2.53 against 2.94-3.18), a property of the model.
-- A NaN/inf check before sampling that saves the request's input and logits, to find the cause of the one prefill
-  restart seen in testing.
-- A one-token answer with the reasoning parser on (empty or "�").
+- **Image answers decode more slowly** (TPOT 22-27 % above text at concurrency 16): their speculative acceptance
+  length is lower. Reading the code, the draft layers get the same input at image positions as in the official
+  reference and in SGLang on GPUs, so we count it as a property of the model; a numeric comparison against the
+  reference would settle it.
+- **The slower tail in mixed traffic** (TTFT p90 1.746 s with one image request every 5 s next to AgentX c16,
+  1.563 s without): our diagnosis run could not separate scheduling from the image work itself; the next step is
+  the prefill's scheduling of image and text requests.
+- **Prefill memory with images on** (23.0-23.4 GiB of 24 GiB per logical core): fewer buckets for the batched image
+  programs, or a switch that computes image requests one at a time again; either needs the image throughput and the
+  memory measured again.
+- **The cause of the NaN/inf first-token logits**: the saved case does not record where the request's cached prefix
+  came from (host tier or device, its length, the call's chunk plan); with that, the next case could be told apart
+  from the replays that stayed finite.
+- **Error cleanup on very large request bodies**: it runs on the node's event loop in time linear in the body (about
+  0.2 s per MiB, measured on 2-8 MiB bodies); moving it off the event loop bounds the wait of other requests.
+- Not planned: the empty one-token answers and the strict-validation errors of newer SDKs are SGLang's behaviour on
+  GPUs too; changing them would make this deployment answer differently from SGLang.
+
+Each change will be measured again on the changed code with the same acceptance rules.
 
 ## Before production
 
@@ -681,6 +1119,9 @@ This tutorial stops at a working, benchmarked deployment. Before production traf
 | The KV hand-off fails (`Decode transfer failed`) while ping works | the security group lacks the self-referencing outbound rule (Prerequisites) |
 | Every program compiles again on a restart | the checkout path changed (cache keys include source paths), or a different `DSV41_ROOT` |
 | `deep C-states (C1E/C6+) disabled on 0 cpu states: POLL C1` in the logs | normal on this kernel: the instance exposes no deeper idle state |
+| `/v1/responses` does not work, and the server logs have `OpenAI Responses API (/v1/responses) disabled` (and `API_RESPONSES_GUARD skipped (...)`) | the servers do not import openai 2.8.0: run `bash scripts/set_api.sh on` on both nodes, then restart the pair. Running `write_pd_env.sh` again removes the two lines it writes |
+| With images on, the first start on empty caches stops during the prefill's warm-up | SGLang's warm-up limit (1800 s by default) is shorter than that start: `pd.env` needs `SGLANG_WARMUP_TIMEOUT=3600`, which `set_vision.sh on` writes |
+| A request fails with HTTP 5xx and the prefill log has a `DSV41_NONFINITE_LOGITS` line | the first-token logits were NaN or inf; only that request failed (both, when two were computed together), and the case is saved under `DSV41_PF_NONFINITE_DIR`. Retry the request |
 
 ## Repository layout
 
@@ -700,11 +1141,12 @@ This tutorial stops at a working, benchmarked deployment. Before production traf
 | [scripts/smoke.py](scripts/smoke.py), [data/gsm8k_test_first5.json](data/gsm8k_test_first5.json) | smoke test |
 | [scripts/setup_agentx.sh](scripts/setup_agentx.sh), [run_agentx_point.sh](scripts/run_agentx_point.sh), [summarize_agentx.py](scripts/summarize_agentx.py) | AgentX benchmark |
 | [scripts/build_evaldata.py](scripts/build_evaldata.py) | accuracy data for the plugin's `evals_pd.sh` |
-| [patches/01-vision/](patches/01-vision/README.md) | layer 1, image input: 4 patches on `6b157ec`, `series`, `layer.env` (base and result trees), description |
-| [scripts/apply_patches.sh](scripts/apply_patches.sh), [set_vision.sh](scripts/set_vision.sh) | put the plugin checkout on a layer; switch image input on or off in `pd.env` |
+| [patches/layer1/](patches/layer1/README.md) | layer 1: 6 patches on `6b157ec`, `series`, `layer.env` (base and result trees), description |
+| [scripts/apply_patches.sh](scripts/apply_patches.sh), [set_vision.sh](scripts/set_vision.sh), [set_api.sh](scripts/set_api.sh) | put the plugin checkout on a layer; switch image input, or the openai 2.8.0 directory and the Responses limit, on or off in `pd.env` |
+| [scripts/structured_output_example.py](scripts/structured_output_example.py) | structured output on the client side (Step 7) |
 | [CHANGELOG.md](CHANGELOG.md) | the layers and their changes |
 | [requirements/](requirements/) | package lists of the serving venv and of the benchmark client as measured (reference) |
-| [results/](results/) | our measurements: AgentX (1214 and the original model), accuracy, API checks, times |
+| [results/](results/) | our measurements: AgentX (1214 and the original model), accuracy, API checks, times, layer 1 |
 | [NOTICE](NOTICE), [PROVENANCE.md](PROVENANCE.md), [LICENSE](LICENSE) | origin of the content, third-party sources, license |
 
 ## Related resources

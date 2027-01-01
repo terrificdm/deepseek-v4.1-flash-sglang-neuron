@@ -13,7 +13,7 @@ at commit `6b157ec` (sources named under each table).
 - [6. API behaviour checks (1214)](#6-api-behaviour-checks-1214)
 - [7. Times](#7-times)
 - [8. Files](#8-files)
-- [9. Image input (layer 1)](#9-image-input-layer-1)
+- [9. Layer 1](#9-layer-1)
 
 ## 1. Setup
 
@@ -176,7 +176,7 @@ both servers (the configuration of this tutorial). Temperature 0.
   `logit_bias`, `n` = 2, `logprobs` with `top_logprobs` 2, `top_k` 300 and `response_format` with a JSON schema return
   400 (each with a message naming the parameter).
 - Through the balancer, `/v1/chat/completions`, `/generate` and `/v1/models` answer; `/v1/responses` and
-  `/v1/messages` return 404.
+  `/v1/messages` returned 404 on layer 0 (layer 1 adds them, [section 9](#9-layer-1)).
 
 ## 7. Times
 
@@ -199,88 +199,131 @@ both servers (the configuration of this tutorial). Temperature 0.
 1214, `cleanroom_1214` = the clean-room re-run of section 2), extracted from the InferenceX JSON, aiperf's summary and the decode log. The full aggregated JSONs and logs
 stay with us; they contain host-specific details.
 
-## 9. Image input (layer 1)
+## 9. Layer 1
 
-Layer 1 ([patches/01-vision](../patches/01-vision/README.md)) on the same two nodes and software as sections 1-2,
-plugin tree `5291d48f` (= `6b157ec` + the four patches), images on unless noted (`set_vision.sh on`). The runs used the
-tested code, which differs from this tree only in comments, docstrings and one test-tool default. Measured
-2026-12-27 to 2026-12-29 against 47 acceptance items that we registered before the first device run and judged with
-a script; the judgement: **41 met, 6 not met** (listed at the end of this section).
+Layer 1 ([patches/layer1](../patches/layer1/README.md)) on the same two nodes and software as sections 1-2, plugin
+tree `6b4bf48c` (= `6b157ec` + the six patches). All runs used one and the same tested code, which differs from this
+tree only in comments, docstrings and one test-tool default. Measured 2026-12-30 to 2026-12-31 (UTC) against three
+sets of acceptance items that we registered before the first device run and judged with a script:
+
+| Set | Items | Met | Not met | Judged at publication |
+|---|---:|---:|---:|---:|
+| Image input | 47 | 43 | 4 | 0 |
+| Messages and Responses | 39 | 35 | 2 | 2 |
+| Changes for every request | 23 | 14 | 2 | 7 |
+
+The items judged at publication check this repository's text, the patches against the tested code, and our records
+of the runs and backups. Two of the 7 of the last set follow from items of the other sets that were not met, so they
+are not met either: **not all items are met**. The items not met are listed at the end of this section. No threshold,
+baseline or counting rule was changed after a measurement. Two conditions for starting the image set's runs were
+relaxed after a measurement (no non-finite logits in the runs before it; the prefill memory of the soak run), so the
+runs went ahead; neither changed a judgement.
 
 **Text path**
 
 | Check | Result |
 |---|---|
-| 16 text prompts on one node, layer 1 against layer 0 | bitwise identical outputs |
-| Text programs on fresh compile caches, images off | prefill 69, decode 18 NEFFs (layer 0: 69, 18); with images on the prefill adds the image programs (106), the decode none; a restart compiles nothing |
+| 16 text prompts on one node, layer 1 against layer 0 (two sequences) | bitwise identical outputs |
+| Programs on fresh compile caches | images off: prefill 69, decode 18 NEFFs (layer 0: 69, 18); images on: prefill 115 (the image programs, 9 of them for image pairs), decode 18; a restart compiles nothing |
 | Text first token and prompt ids on the pair (14 prompts, tool and thinking requests) | equal to layer 0 |
-| GSM8K (1,319, no thinking, greedy, real acceptance) | 1280 correct, 97.04 % (layer 0: 96.89, runs of one build 96.89-97.27) |
+| Prompt ids, sampling parameters and greedy output over chat, messages and responses | equal on both nodes |
+| GSM8K (1,319, no thinking, greedy, real acceptance, images on) | 1279 correct, 96.97 % (layer 0: 96.89) |
 
 **AgentX c16, 3600 s, benchmark mode (`AL=3.51`), text-only traffic**
 
 | Configuration | Output tok/s | TPOT p50 (ms) | Interactivity p50 | TTFT mean (s) | TTFT p90 (s) | Cache hit | Client errors |
 |---|---:|---:|---:|---:|---:|---:|---:|
 | Layer 0, no parser flags (section 2) | 567.70 | 9.89 | 101.13 | 0.856 | 1.501 | 0.968 | 0 |
-| Layer 0, parser flags | 568.75 | 9.83 | 101.70 | 0.879 | 1.575 | 0.968 | 0 |
-| Layer 1, images off | 567.90 | 9.83 | 101.71 | 0.886 | 1.529 | 0.968 | 1 |
-| Layer 1, images on | 567.22 | 9.83 | 101.64 | 0.896 | 1.536 | 0.968 | 2 |
-| Layer 1, images on, plus one image request every 5 s | 567.25 | 9.89 | 101.06 | 0.948 | 1.754 | 0.966 | 1 |
+| Layer 0, parser flags | 569.27 | 9.82 | 101.81 | 0.883 | 1.566 | 0.968 | 1 |
+| Layer 1, images off, the two APIs on (the default after `apply_patches.sh layer1`) | 568.12 | 9.85 | 101.48 | 0.874 | 1.519 | 0.968 | 3 |
+| Layer 1, images on, without the openai 2.8.0 directory | 567.72 | 9.82 | 101.77 | 0.886 | 1.563 | 0.968 | 1 |
+| Layer 1, images on, the two APIs on | 567.87 | 9.82 | 101.84 | 0.887 | 1.578 | 0.968 | 0 |
+| Layer 1, images on, without the openai 2.8.0 directory, plus one image request every 5 s | 567.10 | 9.89 | 101.09 | 0.951 | 1.746 | 0.966 | 1 |
 
-- Against the first row: images on changes output throughput by -0.08 %, TPOT -0.6 %, interactivity +0.5 %, TTFT
-  mean +4.6 %, p90 +2.4 %; against layer 0 with the parser flags (the same launch flags apart from the image ones):
-  -0.27 %, 0 %, -0.05 %, +1.8 %, -2.5 %.
-- The client errors are warm-up requests whose only generated token was `</think>` (removed by the reasoning parser:
-  empty answer) or half of a multi-byte character; see [Known limitations](../patches/01-vision/README.md#known-limitations).
-- In the last row the image client sent 955 requests (318 large, 318 medium, 319 small, all different images), 0
-  errors, image TTFT p50 0.510 s.
+- Against layer 0 with the parser flags (the second row, measured in the same days): images off changes output
+  throughput by -0.20 %, TPOT +0.3 %, interactivity -0.3 %, TTFT mean -1.0 %, p90 -3.1 %; images on with the APIs
+  -0.25 %, 0 %, +0.02 %, +0.4 %, +0.7 %.
+- The client errors are warm-up requests whose only generated token was `</think>`, the first part of a multi-byte
+  character or `\n\n`: the answer is empty and the client counts it as an error; see
+  [Known limitations](../patches/layer1/README.md#known-limitations).
+- In the last row the image client sent 958 requests (319 large, 319 medium, 320 small, all different images), 0
+  errors, image TTFT p50 0.511 s.
 
-**Image requests** (one cold image + a short question, `stream`, temperature 0, no thinking, through the balancer;
+**Image requests** (one new image + a short question, `stream`, temperature 0, no thinking, through the balancer;
 text controls have the same prompt token count)
 
 | | Large 1302×1302 | Medium 1024×768 | Small 544×544 |
 |---|---:|---:|---:|
 | Image tokens | 994 | 496 | 184 |
-| Concurrency 1, 20 pairs: TTFT p50 image / text (s) | 0.499 / 0.301 | 0.436 / 0.291 | 0.389 / 0.283 |
-| Concurrency 16, 300 s, 64 output tokens: requests/s image / text | 3.12 / 4.68 | 3.38 / 4.82 | 3.56 / 5.11 |
-| same: output tok/s image / text | 200 / 300 | 216 / 308 | 228 / 327 |
-| same: TPOT p50 image / text (ms) | 14.6 / 12.4 | 14.9 / 12.1 | 15.0 / 12.3 |
-| same: TTFT p90 image / text (s) | 4.16 / 2.76 | 3.87 / 2.71 | 3.63 / 2.51 |
-| ViT device time of the bucket (ms) | 39.4 (9216) | 34.5 (4608) | 28.2 (2048) |
+| Concurrency 1, 20 pairs: TTFT p50 image / text (s) | 0.503 / 0.303 | 0.428 / 0.292 | 0.384 / 0.283 |
+| Concurrency 16, 300 s, 64 output tokens: requests/s image / text | 3.80 / 4.64 | 4.22 / 4.82 | 4.54 / 5.09 |
+| same: output tok/s image / text | 243 / 297 | 270 / 308 | 291 / 326 |
+| same: TPOT p50 image / text (ms) | 15.1 / 12.4 | 15.1 / 12.2 | 15.6 / 12.3 |
+| same: TTFT p90 image / text (s) | 3.27 / 2.80 | 2.95 / 2.71 | 2.65 / 2.53 |
 
-- At concurrency 16 the prefill device was busy 90-93 % of the time with image requests; text requests were computed
-  two per first-token call (0.388 s a call), image requests one per call (0.287 s). Draft acceptance length: 2.53-2.55
-  with images, 2.94-3.18 for the text controls.
-- Same image again: TTFT 0.498 s. An 11th turn with 10 images in the history: 1.14 s.
-- For comparison, the ViT on the host CPU (the reference code, 16-32 threads) took 4.2-6.0 s for the large size,
-  1.1-2.1 s for 1024×768 and 0.30-1.45 s for 544×544.
+- Image requests are computed two per first-token call, as text requests are. Computed one per call (measured on
+  the same requests before the pairing), they reached 0.67 / 0.70 / 0.70 of text and TTFT p90 +1.40 / +1.16 / +1.12 s.
+- Draft acceptance length (the pairing changes only the prefill): 2.53-2.55 with images, 2.94-3.18 for the text
+  controls. The draft layers get the same input at image positions as in the official reference and in SGLang on GPUs.
+- Same image again: TTFT 0.525 s. An 11th turn with 10 images in the history: 1.11 s.
 
 **Accuracy** (no thinking, greedy, real acceptance; 200 questions each, `random.Random(0).sample`)
 
 | Benchmark | With the images | Same questions without the images |
 |---|---:|---:|
-| DocVQA (validation), ANLS | 0.966 | 0.037 |
-| MMMU-Pro (standard, 10 options), accuracy | 0.585 (0.78 with thinking) | 0.355 |
+| DocVQA (validation), ANLS | 0.964 | 0.037 |
+| MMMU-Pro (standard, 10 options), accuracy | 0.585 (0.77 with thinking) | 0.355 |
 
 DeepSeek publishes no DocVQA or MMMU-Pro number for 1214; these subsets check that the image path works, they are not
 comparable to a published score.
+
+**Messages and Responses** (images on, the two APIs on, through the balancer)
+
+| Check | Result |
+|---|---|
+| Existing paths: chat prompt ids, first tokens, the balancer's bytes for chat / `/generate` / `/v1/completions` | unchanged |
+| Device programs of three runs with the APIs | prefill 115, decode 34 before and after each run; 0 compiles after ready |
+| Messages: text, thinking, tools (parallel, round trip, agent loop), count_tokens, stream events, errors, images | met |
+| Responses: text, reasoning, tools, stateless replay, stream events, errors, images | met |
+| Image and request rules: refused images and URLs, downloads, the 16 MiB `encrypted_content` limit, no secrets in the logs | met |
+| GSM8K (1,319) over chat / messages / responses | 1274 / 1276 / 1277 |
+| Concurrency 1, 20 requests each: TTFT median chat / messages / responses (s) | 0.294 / 0.295 / 0.294 |
+| same: decode speed median (tok/s) | 64.2 / 64.5 / 64.3 |
+| Mixed traffic, the three entries at concurrency 16 for 10 minutes | 983 / 971 / 997 requests, 0 HTTP errors, 0 restarts; strict SDK validation failed on 484 chat and 67 messages answers (see "Not met") |
+| Structured output example of the README, over chat | JSON 10/10, tool call 10/10, every case on the first try |
+
+**Changes for every request**
+
+| Check | Result |
+|---|---|
+| Injected NaN/inf logits, non-streamed and streamed, single and paired | the request fails with 500 (a pair: both), other requests unaffected, no restart, its engine state released, the case saved; a streamed request ends with an error in 0.27-0.42 s, the failure sent to 64 of 64 decode endpoints |
+| Two-hour soak, image and text requests | 7,304 s, 14,777 image and 17,173 text requests, 0 non-200 answers, 0 restarts, 0 non-finite logits |
+| Non-finite logits without injection, all device runs | 1 case in 66 runs (see "Not met") |
+| Error answers of malformed requests, unit test and through the balancer | no server path, source location, internal address or routing-field value |
+| Non-inline images in chat, messages and responses (`file://`, `ftp://`, a path) | refused before the renderer with one message, 400 as before |
+| Usual SDK calls (openai SDK 3.76.1, anthropic SDK 2.25.0; 8 uses, streamed and not) | no error, no lost field |
+| One-token answers: 4 tokens × thinking on / off × streamed or not | as registered: empty for `</think>`, half a multi-byte character and `\n\n`, the same as SGLang on GPUs |
+| The default configuration (images off, the two APIs on): functions and text against layer 0 | met |
 
 **Other measurements**
 
 | Item | Result |
 |---|---|
-| Prefill device memory per logical core (24 GiB) | 22.65 GiB at ready, 22.67 after 300 image requests (layer 0: 21.2-21.4) |
-| Decode device memory | unchanged (19.36 GiB) |
-| Start with images on: empty caches / restart | 22.0 / 14.0 minutes to `FRESH_PD_READY` |
-| 300 image requests at concurrency 8 (new and repeated images, follow-ups, 2-4 images a request) | 0 errors, same first token for every repeat |
-| 40 large images × 3 rounds against the encoder cache (eviction) | 0 errors, 476 evictions, 186 re-encodes, same first tokens |
-| 2-hour soak, image and text rounds alternating, concurrency 16 | 29,637 requests, all 200 |
+| Prefill device memory per logical core (24 GiB), images on | 23.03-23.27 GiB at ready, up to 23.36 after 300 image requests (layer 0: 21.2-21.4) |
+| Decode device memory | unchanged (19.32-19.36 GiB) |
+| Start with images on: empty caches / restart | 26.3 / 15.5 minutes to `FRESH_PD_READY` |
+| 300 image requests at concurrency 8 (new and repeated images, follow-ups, several images a request) | 0 errors, same first token for every repeat |
+| 40 large images × 3 rounds against the encoder cache (eviction) | 0 errors, 478 evictions, 188 re-encodes, same first tokens |
 
 **Not met** (by the registered rules; we publish layer 1 with these stated):
 
-| Item | What was measured | Rule |
-|---|---|---|
-| Image throughput at concurrency 16 | 0.67-0.70 of text; TPOT +18-23 %; TTFT p90 +1.11 to +1.40 s | ≥ 0.80 of text; TPOT ≤ +5 %; TTFT p90 ≤ +0.30 / +0.45 / +0.75 s |
-| Mixed traffic | TTFT p90 1.754 s; 1 client error | ≤ 1.10 × the images-on point (1.690 s); 0 errors |
-| AgentX c16 with images on | every metric within its bound; 2 client errors | 0 errors |
-| No compile and no restart while serving | one run had the prefill restart of [Known limitations](../patches/01-vision/README.md#known-limitations) (5,079 requests HTTP 502) and its programs compiled again after the restart | 0 |
-| Run records | the run with the restart has 2 engine starts; backups of our development code were not checked on 2 of the 3 test days | 1 start per run; a checked backup on every test day |
+| Set | Item | What was measured | Rule |
+|---|---|---|---|
+| Image input | Image throughput at concurrency 16 | requests/s 0.82-0.89 of text and TTFT p90 +0.12 to +0.47 s (both within their bounds); TPOT 22-27 % above text | TPOT ≤ text × 1.05 |
+| Image input | Mixed traffic | TTFT p90 1.746 s; 1 client error | ≤ 1.10 × the images-on point (1.720 s); 0 errors |
+| Image input | AgentX c16 with images on | every metric within its bound; 1 client error, and 1 in the layer-0 point with the parser flags that it is compared with | 0 errors |
+| Image input | Prefill device memory | 23.03-23.36 GiB per logical core | ≤ 23.0 GiB (1 GiB headroom) |
+| Messages and Responses | Baseline check of the set | fails by its rule: it requires the image set to pass as a whole | — |
+| Messages and Responses | Mixed traffic over the three entries | 0 HTTP errors; strict SDK validation (`model_validate`) failed on 484 of 983 chat and 67 of 971 messages answers | 0 protocol errors |
+| Changes for every request | No non-finite logits in any device run | 1 case: a text request in a one-hour AgentX run with images off failed alone and the server kept serving; the run was on the code before the failure notice to the decode was added, so this streamed request waited 1,944.6 s for its decode; 8 replays stayed finite | 0 cases |
+| Changes for every request | AgentX c16 in the default configuration | every metric within its bound; 3 client errors | 0 errors |

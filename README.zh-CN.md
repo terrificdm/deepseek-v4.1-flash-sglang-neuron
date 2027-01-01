@@ -8,8 +8,8 @@
 > 仓库内容的再整理。模型代码、部署脚本、发布配置和公开的参考数字都来自该仓库；我们把它们整理成针对
 > `DeepSeek-V4.1-Flash-1214` 的一步步教程，把步骤包装成参数化脚本，并加上我们自己的实测结果。本仓库不包含
 > qingzwang/sglang-neuron 或 SGLang 的任何文件：脚本按锁定的 commit 克隆这两个仓库。详见 [NOTICE](NOTICE)、
-> [PROVENANCE.md](PROVENANCE.md)。可选的图片输入层（[patches/01-vision](patches/01-vision/README.zh-CN.md)）是我们在该 commit
-> 之上自己做的改动，以补丁形式提供。
+> [PROVENANCE.md](PROVENANCE.md)。可选的第 1 层（[patches/layer1](patches/layer1/README.zh-CN.md)：图片输入、Anthropic
+> Messages 和 OpenAI Responses 接口，以及修复）是我们在该 commit 之上自己做的改动，以补丁形式提供。
 
 本教程在两台 **trn2.48xlarge** 上用 SGLang 和 sglang-neuron 插件部署
 [deepseek-ai/DeepSeek-V4.1-Flash-1214](https://huggingface.co/deepseek-ai/DeepSeek-V4.1-Flash-1214)，prefill 和 decode
@@ -35,7 +35,7 @@
 - [第 8 步：冒烟测试](#第-8-步冒烟测试)
 - [第 9 步：压测（AgentX）](#第-9-步压测agentx)
 - [精度（可选）](#精度可选)
-- [图片输入（可选，第 1 层）](#图片输入可选第-1-层)
+- [第 1 层：图片、Messages 和 Responses 接口](#第-1-层图片messages-和-responses-接口)
 - [停止、重启和恢复](#停止重启和恢复)
 - [限制](#限制)
 - [后续优化方向](#后续优化方向)
@@ -57,8 +57,10 @@ prefill ══ KV 记录经 NIXL LIBFABRIC / EFA（设备到设备）══> dec
   draft。直接使用官方 checkpoint；decode 用的 FP8 expert store 在节点上由它转换生成。
 - **服务能力**：`/v1/chat/completions`（流式和非流式）、结构化 `tool_calls`（含一轮多个并行调用）、thinking 及
   `reasoning_content`、`reasoning_effort`、1,048,064 token 上下文、带主机内存层（HiCache）的前缀缓存。
-- **图片输入**：可选，需要第 1 层的补丁（[版本层次](#版本层次)）。
-- **暂不支持**（详见[限制](#限制)）：结构化输出 / JSON 模式、`tool_choice: "required"` 或指定函数、
+- **第 1 层**（[版本层次](#版本层次)）：图片输入（可选，默认关闭），以及经同一个 balancer 提供的 Anthropic
+  `/v1/messages` 和 OpenAI `/v1/responses`。
+- **暂不支持**（详见[限制](#限制)）：结构化输出 / JSON 模式（客户端做法见
+  [结构化输出（客户端做法）](#结构化输出客户端做法)）、`tool_choice: "required"` 或指定函数、
   penalties / `logit_bias` / `n` > 1 / `logprobs`。
 
 DeepSeek-V4.1-Flash-1214 实测（AgentX，每点 3600 s，压测模式；[results/README.md](results/README.md)）：
@@ -87,13 +89,13 @@ DeepSeek-V4.1-Flash-1214 实测（AgentX，每点 3600 s，压测模式；[resul
 
 ## 版本层次
 
-本教程按层组织。第 0 层是插件公开的 commit 原样；之后每一层是在上一层之上的一组补丁，用
-[scripts/apply_patches.sh](scripts/apply_patches.sh) 应用。可以停在任何一层。每层的改动见 [CHANGELOG.md](CHANGELOG.md)。
+本教程有两层。第 0 层是插件公开的 commit 原样；第 1 层是在它之上的一组补丁，用
+[scripts/apply_patches.sh](scripts/apply_patches.sh) 应用。可以停在第 0 层。每层的改动见 [CHANGELOG.md](CHANGELOG.md)。
 
 | 层 | 增加的内容 | 怎么得到 | 实测影响 | 已知限制 |
 |---|---|---|---|---|
 | 0（`layer0-text`） | 第 0–9 步的纯文本部署：qingzwang/sglang-neuron `6b157ec` 原样 | 第 0–9 步 | 本 README 里的各表 | [限制](#限制) |
-| 1（`layer1-vision`） | 图片输入：预处理在 CPU 上，ViT 和 aligner 在 prefill 节点的 NeuronCore 上；默认关闭，打开才生效 | `apply_patches.sh 01-vision`，再 `set_vision.sh on`（[patches/01-vision](patches/01-vision/README.zh-CN.md)） | 打开图片、只有文本请求时：AgentX c16 的吞吐、TPOT、交互与加同样 parser 参数的第 0 层相差 0.3% 以内，TTFT 均值 +1.8%；并发 1 时带图 TTFT 多 0.10–0.20 秒 | 并发 16 时带图处理量约为文本的 0.7；混合负载下慢尾偏慢；测试中出现过一次原因不明的 prefill 重启（[详情](patches/01-vision/README.zh-CN.md#已知限制)） |
+| 1（`layer1`） | 图片输入（预处理在 CPU 上，ViT 和 aligner 在 prefill 节点的 NeuronCore 上；默认关闭，打开才生效）；经 balancer 提供 `/v1/messages` 和 `/v1/responses`；两个带图请求在首 token 步骤里一起算；首 token 采样前检查 NaN/inf；校验错误里不带服务器路径 | `apply_patches.sh layer1`（它同时运行 `set_api.sh on`），需要图片时再 `set_vision.sh on`（[第 1 层](#第-1-层图片messages-和-responses-接口)、[patches/layer1](patches/layer1/README.zh-CN.md)） | AgentX c16 文本负载，关掉或打开图片：吞吐、TPOT、交互与加同样 parser 参数的第 0 层相差 0.4% 以内，TTFT 相差 3.1% 以内；并发 1 时带图 TTFT 多 0.10–0.20 秒；并发 16 时带图处理量是文本的 0.82–0.89 | 带图回答解码较慢；混合负载下慢尾偏慢；打开图片时 prefill 显存余量小；1 个 token 的回答可能为空；新版 SDK 的严格校验会报错（[详情](patches/layer1/README.zh-CN.md#已知限制)） |
 
 ## 前提条件
 
@@ -435,6 +437,94 @@ print(r.choices[0].message.reasoning_content)   # 推理内容（SGLang 的扩�
 print(r.choices[0].message.content)             # 回答
 ```
 
+### 结构化输出（客户端做法）
+
+服务端不约束输出：`response_format` 带 JSON schema、`tool_choice: "required"` 和指定函数都返回 400（[限制](#限制)）。
+客户端可以用"校验 + 重试"得到同样的结果：
+
+- **符合 schema 的 JSON**：把 pydantic 模型的 JSON schema 写进 system prompt，要求只输出 JSON；校验回答（模型加了代码块
+  围栏时先去掉）；不合格时把回答和校验错误发回去，让模型重答（最多 3 次）。
+- **必须调用工具**：发 `tool_choice: "auto"`，system prompt 写明必须调用其中一个工具；回答里没有 `tool_calls` 时，补一条
+  user 消息要求调用工具，再发一次（最多 3 次）。
+
+下面两个函数只需要 `openai` 包（pydantic 随它安装）：
+
+```python
+import json
+import re
+
+from openai import OpenAI
+from pydantic import BaseModel, ValidationError
+
+MAX_ATTEMPTS = 3
+FENCE = re.compile(r"^\s*`{3}[a-zA-Z]*\s*\n(.*?)\n\s*`{3}\s*$", re.DOTALL)  # a reply wrapped in a code fence
+
+
+def ask_json(client: OpenAI, model: str, schema: type[BaseModel], prompt: str):
+    """Returns (an instance of schema, or None after MAX_ATTEMPTS failed tries; the number of tries used)."""
+    messages = [
+        {"role": "system", "content": "Reply with one JSON object that matches this JSON schema and nothing else "
+                                      "(no explanation):\n" + json.dumps(schema.model_json_schema())},
+        {"role": "user", "content": prompt},
+    ]
+    for attempt in range(1, MAX_ATTEMPTS + 1):
+        r = client.chat.completions.create(model=model, messages=messages, max_tokens=1024)
+        text = r.choices[0].message.content or ""
+        fenced = FENCE.match(text)
+        try:
+            return schema.model_validate_json(fenced.group(1) if fenced else text), attempt
+        except ValidationError as e:
+            messages += [{"role": "assistant", "content": text},
+                         {"role": "user", "content": f"That reply does not match the schema:\n{e}\n"
+                                                      "Reply again with only the corrected JSON object."}]
+    return None, MAX_ATTEMPTS
+
+
+def ask_tool_call(client: OpenAI, model: str, tools: list, prompt: str):
+    """Returns (the tool calls of the reply, or None after MAX_ATTEMPTS tries without one; the number of tries)."""
+    messages = [
+        {"role": "system", "content": "You must call one of the tools below. Do not answer directly."},
+        {"role": "user", "content": prompt},
+    ]
+    for attempt in range(1, MAX_ATTEMPTS + 1):
+        r = client.chat.completions.create(model=model, messages=messages, tools=tools, tool_choice="auto",
+                                           max_tokens=1024)
+        message = r.choices[0].message
+        if message.tool_calls:
+            return message.tool_calls, attempt
+        messages += [{"role": "assistant", "content": message.content or ""},
+                     {"role": "user", "content": "Please call one of the tools."}]
+    return None, MAX_ATTEMPTS
+```
+
+用法如下（脚本里每部分的第一个用例）：
+
+```python
+class Person(BaseModel):
+    name: str
+    age: int
+    city: str
+
+
+client = OpenAI(base_url="http://127.0.0.1:8000/v1", api_key="EMPTY")   # 服务不校验 key
+person, tries = ask_json(client, "deepseek-ai/DeepSeek-V4.1-Flash", Person,
+                         "Extract the person: Maria Lopez is a 34-year-old architect who lives in Madrid.")
+calls, tries = ask_tool_call(client, "deepseek-ai/DeepSeek-V4.1-Flash", TOOLS, "What is the weather like in Paris today?")
+```
+
+`TOOLS` 是脚本里三个工具（`get_weather`、`get_local_time`、`convert_currency`）的列表，格式同上面的工具调用示例。
+
+[scripts/structured_output_example.py](scripts/structured_output_example.py) 包含这两个函数和每种做法各 10 个内置用例。
+`U` 用上面的值，在 Python 示例的 venv 里运行：
+
+```bash
+~/openai-venv/bin/python scripts/structured_output_example.py --url $U --out /mnt/nvme/dsv41/results/structured.json
+```
+
+每个用例打印一行，全部用例都在 3 次之内成功时最后一行是 `STRUCTURED_OK`。经 balancer 实测一次（第 1 层、打开图片、
+`/v1/chat/completions`）：JSON 10/10，工具调用 10/10，每个用例都是第一次就成功。同样的做法也适用于 `/v1/messages` 和
+`/v1/responses`（第 1 层），我们只在 chat 上实测过。
+
 ## 第 8 步：冒烟测试
 
 **decode 节点**，在第 6 步启动的服务上（真实接受模式），`U` 用第 7 步的值：
@@ -525,40 +615,317 @@ PY=/mnt/nvme/dsv41/venv/bin/python bash evals/evals_pd.sh /mnt/nvme/dsv41/result
 GSM8K 97.12、MMLU-Pro 85.40、AIME ×8 合并 74.03。MMLU-Pro 的题目不一定和公开结果相同，AIME 每次运行之间波动较大。
 数据的预期 md5 和详细说明见 [results/README.md 第 5 节](results/README.md#5-accuracy-1214)。
 
-## 图片输入（可选，第 1 层）
+## 第 1 层：图片、Messages 和 Responses 接口
 
-第 1 层加上图片输入（OpenAI 的 `image_url`，以及 `/generate` 的 `image_data`），分工与 GPU 相同：图片预处理在两台节点的
-tokenizer 里用 CPU 做，ViT 和 aligner 在 prefill 节点的 NeuronCore 上算。默认关闭，所以第 1 层有两种用法：
+第 1 层是插件 commit 之上的 6 个补丁（[patches/layer1](patches/layer1/README.zh-CN.md)），加了：
 
-- **只用文本**（`set_vision.sh off`，或停在第 0 层）：不加载任何图片模块，文本的行为和性能与第 0 层相同（关掉图片时
-  AgentX c16：567.90 tok/s，TPOT p50 9.83 ms，TTFT 均值 0.886 秒，p90 1.529 秒）；chat 消息带 `image_url` 返回 400。
-- **需要读图**（`set_vision.sh on`）：两台节点设 `DSV41_VL=1`，启动参数加 `--enable-multimodal
-  --image-processor-backend pil --limit-mm-data-per-request {"image":64}`，balancer 设 `DSV41_BAL_FETCH_IMAGES=1`。
-  只有文本请求时性能基本不变（567.22 tok/s，TPOT 9.83 ms，TTFT 均值 0.896 秒，p90 1.536 秒）；大量带图请求同时来时，
-  带图请求的处理量约为同长度文本请求的 0.7。
+- **图片输入**，可选，默认关闭：OpenAI 的 `image_url`、Anthropic 的 `image` 块、Responses 的 `input_image`，以及
+  `/generate` 的 `image_data`。图片预处理在两台节点的 tokenizer 里用 CPU 做，ViT 和 aligner 在 prefill 节点的
+  NeuronCore 上算。两个带图请求在 prefill 的首 token 步骤里一起算，与两个文本请求一起算的做法相同。
+- **Anthropic Messages 和 OpenAI Responses**：经同一个 balancer 提供 `/v1/messages`（及 `/v1/messages/count_tokens`）
+  和 `/v1/responses`，打上补丁就生效。balancer 把请求转给两台节点上 SGLang 自带的对应处理函数，补上与 chat 相同的 PD
+  字段；SGLang 用同一个编码器把请求转成 chat 的 prompt，所以 prompt、thinking 和工具调用的解析、事件格式都与 GPU 上的
+  SGLang 相同。只会说其中一种协议的客户端（`anthropic`、`openai` SDK，按 Anthropic 协议接入的编码 agent）可以直接使用
+  这套部署。
+- **对所有请求生效的改动**：prefill 在采样首 token 之前检查 logits，出现 NaN 或 inf 时只让这个请求以 HTTP 5xx 失败，服务
+  继续运行；请求校验错误里不再带服务器的文件路径，也不带 balancer 加的路由字段；打开图片时，data URL 以外的图片在 chat
+  渲染之前统一用一条报错拒绝。
 
-**两台节点**，先停掉服务（decode 节点上 `bash scripts/stop_pd.sh`）：
+关掉图片时，文本请求算出的 token 与第 0 层相同，启动时编译的设备程序也与第 0 层相同（空缓存时 prefill 69 个、decode
+18 个）；两个接口不增加任何设备程序。
+
+### 打补丁
+
+在[第 3 步](#第-3-步安装软件)和[第 4 步](#第-4-步节点间-ssh-和-pdenv)之后，或在已经运行的第 0 层部署上做。
+**decode 节点**：服务在运行时先停掉（`bash scripts/stop_pd.sh`）。**两台节点**：
 
 ```bash
-cd ~/deepseek-v4.1-flash-sglang-neuron
-bash scripts/apply_patches.sh 01-vision    # APPLY_OK 01-vision
-bash scripts/set_vision.sh on              # VISION_ON ... (md5 ...)：两台节点的 md5 相同
+cd ~/deepseek-v4.1-flash-sglang-neuron && git pull
+bash scripts/apply_patches.sh layer1     # API_ON ... (md5 ...)，然后 APPLY_OK layer1 (tree 6b4bf48c...)
 ```
 
-然后按第 6 步启动（`bash scripts/start_pd.sh serve`）。应用补丁后的第一次启动会重新编译（缓存为空时 22.0 分钟到就绪，
-之后重启 14.0 分钟）。请求示例（`U`、`M` 同第 7 步）：
+[scripts/apply_patches.sh](scripts/apply_patches.sh) 核对 checkout 在第 0 层且没有改动，在那里建本地分支
+`tutorial/layer1`，用 `git am` 打补丁并核对结果 tree，然后运行 [scripts/set_api.sh](scripts/set_api.sh) `on`，两个接口
+需要它：
+
+- SGLang 的 Responses 代码导入的名字在 `openai` 2.8.0（SGLang 锁定的版本）里才有，而插件的 venv 脚本装的是 2.6.1；没有
+  2.8.0 时 SGLang 启动时跳过这个接口（日志 `OpenAI Responses API (/v1/responses) disabled: ... ImportError ...`）。
+  `set_api.sh on` 下载一次 openai 2.8.0 的 wheel，sha256 不等于 [config/versions.env](config/versions.env) 的
+  `OPENAI_WHEEL_SHA256`（PyPI 公布的值）就拒绝；用 `--no-deps --no-index --require-hashes` 装进暂存目录，按 wheel 的文件
+  清单逐个核对后，才把目录改名为 `/mnt/nvme/dsv41/openai_pkg`。不改服务 venv。
+- 在 `pd.env` 里写两行：
+
+  ```bash
+  DSV41_EXTRA_PYTHONPATH=/mnt/nvme/dsv41/openai_pkg   # 服务从这里导入 openai 2.8.0
+  DSV41_API_RESPONSES_GUARD=1                         # 每个请求的 reasoning.encrypted_content 最多解压 16 MiB
+  ```
+
+  插件的 `node_env.sh` 把 `DSV41_EXTRA_PYTHONPATH` 加到服务进程的导入路径上，所以只有经插件脚本启动的进程会用到这个
+  包。SGLang 解压 Responses 请求里的 `reasoning.encrypted_content` 时没有大小上限；有第二行时节点每个请求最多解压 16 MiB。
+- 它打印的 `pd.env` md5 在两台节点上必须相同。
+
+**decode 节点**：按第 6 步启动（`nohup bash scripts/start_pd.sh serve > /dev/null 2>&1 &`），然后检查 decode 日志
+（prefill 节点上同样检查 `/mnt/nvme/dsv41/prefill/logs/pf_serve.log`）：
+
+```bash
+grep -c 'API_RESPONSES_GUARD on' /mnt/nvme/dsv41/decode/logs/dec_serve.log                 # 1 或更多
+grep -c 'Responses API (/v1/responses) disabled' /mnt/nvme/dsv41/decode/logs/dec_serve.log  # 0
+```
+
+首 token 的 logits 不是有限值的请求，prefill 会把现场存在 `DSV41_PF_NONFINITE_DIR` 下（缺省
+`/mnt/nvme/dsv41/prefill/nonfinite`）：prompt 的 token id、logits 和这次调用的信息，不含图片像素，每个进程最多 32 份。
+这些文件随时可以删；`pd.env` 里写 `DSV41_PF_NONFINITE_DIR=off` 时只打日志行 `DSV41_NONFINITE_LOGITS`，不存现场。
+
+### 打开或关掉图片
+
+在打开图片之前，第 1 层只处理文本：
+
+- **关掉图片**（`apply_patches.sh layer1` 之后的状态，或 `set_vision.sh off`）：不加载任何图片模块；chat 消息里带
+  `image_url` 返回 400；文本请求与第 0 层相同，另加两个接口。
+- **打开图片**：**两台节点**，服务已停：
+
+  ```bash
+  bash scripts/set_vision.sh on      # VISION_ON ... (md5 ...)：两台节点的 md5 必须相同
+  ```
+
+  [scripts/set_vision.sh](scripts/set_vision.sh) 写入 `DSV41_VL=1`、`DSV41_BAL_FETCH_IMAGES=1`（balancer 把 `http(s)`
+  图片 URL 下载一次后内联）、`EXTRA` 里的启动参数 `--enable-multimodal --image-processor-backend pil
+  --limit-mm-data-per-request {"image":64}`，以及 `SGLANG_WARMUP_TIMEOUT=3600`。然后按第 6 步启动。空编译缓存时第一次
+  启动到 `FRESH_PD_READY` 用了 26.3 分钟（其他几次最长 36 分钟），重启 15.5 分钟；SGLang 缺省的预热时限 1800 秒会把
+  prefill 停掉，所以有最后一项设置。启动日志里先有 `VL_TOKCHECK prefill <digest>` 和 `VL_TOKCHECK decode <digest>`
+  （两者相同），再有 `VL_STARTUP_TTFT large|medium|small <秒>`。
+
+带图请求（`U`、`M` 同第 7 步）：
 
 ```bash
 IMG=$(base64 -w0 /path/to/picture.jpg)
 curl -s $U/v1/chat/completions -H 'Content-Type: application/json' -d '{"model": "'$M'", "max_tokens": 256,
   "messages": [{"role": "user", "content": [
     {"type": "image_url", "image_url": {"url": "data:image/jpeg;base64,'$IMG'"}},
-    {"type": "text", "text": "What is in this picture? Answer in one sentence."}]}]}'
+    {"type": "text", "text": "图里是什么？用一句话回答。"}]}]}'
 ```
 
-补丁改了什么、请求限制、验证结果、全部实测数字、限制，以及怎么关掉或回退：
-[patches/01-vision/README.zh-CN.md](patches/01-vision/README.zh-CN.md)。结果：[results/README.md 第 9
-节](results/README.md#9-image-input-layer-1)。
+- 经 balancer 时 `image_url.url` 也可以是 `https://` URL，由 balancer 下载。其他来源（`file://`、`ftp://`、本地路径）
+  返回 400 `only inline images are accepted in chat, messages and responses requests (...)`。
+- 一条消息里多张图、前几轮里的图、thinking 和工具调用都可以与图片一起用。原生 `/generate`：
+  `"image_data": ["<data URL 或 base64>"]`，prompt 文字里每张图放一个 `<｜deepseek_image｜>` 占位符。
+- 每张图和每个请求的上限：[patches/layer1/README.zh-CN.md，请求限制](patches/layer1/README.zh-CN.md#请求限制)。
+
+### Anthropic Messages（`/v1/messages`）
+
+下面的示例里 `U`、`M` 同第 7 步。SDK 示例在装了两个 SDK 的 venv 里运行（`~/openai-venv/bin/pip install anthropic
+openai`；测试用的是 anthropic SDK 2.25.0 和 openai SDK 3.76.1）。
+
+**一条消息**（`max_tokens` 必填；加 `"stream": true` 为流式）：
+
+```bash
+curl -s $U/v1/messages -H 'Content-Type: application/json' -d '{"model": "'$M'", "max_tokens": 64, "temperature": 0,
+  "messages": [{"role": "user", "content": "What is the capital of France? Answer in one word."}]}'
+```
+
+实测：一个 `text` 块 `Paris`，`stop_reason` 为 `end_turn`，`usage.input_tokens` 为 16（与同一个问题经 chat 时的 prompt
+长度相同）。回答在 `content` 的 `text` 块里；`stop_reason` 是 `end_turn`、`max_tokens` 或 `tool_use`。流式时事件依次是
+`message_start`、`content_block_start` / `content_block_delta` / `content_block_stop`、`message_delta`、
+`message_stop`，与 Anthropic 官方接口相同；没有 `ping` 事件。
+
+**Thinking**（默认关闭，与 chat 相同）：`"thinking": {"type": "enabled", "budget_tokens": 2048}`（协议要求
+`budget_tokens` ≥ 1024，但不执行）或 `{"type": "adaptive"}`。推理内容以 `thinking` 块在 `text` 块之前返回：
+
+```bash
+curl -s $U/v1/messages -H 'Content-Type: application/json' -d '{"model": "'$M'", "max_tokens": 4096, "temperature": 0,
+  "thinking": {"type": "enabled", "budget_tokens": 2048},
+  "messages": [{"role": "user", "content": "What is 17 + 26? Answer with just the number."}]}'
+```
+
+实测：一个 37 个字符的 `thinking` 块，然后是 `text` 块 `43`。`thinking` 块没有 `signature`（SGLang 不填）；在历史里原样
+发回即可。只给 `output_config.effort` 不会打开 thinking；打开 thinking 时它决定强度档位。
+
+**工具**（Anthropic 格式：`input_schema`；一轮里的多个调用是多个 `tool_use` 块）：
+
+```bash
+curl -s $U/v1/messages -H 'Content-Type: application/json' -d '{"model": "'$M'", "max_tokens": 1024, "temperature": 0,
+  "messages": [{"role": "user", "content": "What is the weather in Beijing and in Shanghai right now, and what time is it in Tokyo? Use the tools; call them all at once."}],
+  "tools": [
+    {"name": "get_weather", "description": "Get the current weather of a city.",
+     "input_schema": {"type": "object", "properties": {"city": {"type": "string"}, "unit": {"type": "string", "enum": ["celsius", "fahrenheit"]}}, "required": ["city"]}},
+    {"name": "get_local_time", "description": "Get the current local time of a city.",
+     "input_schema": {"type": "object", "properties": {"city": {"type": "string"}}, "required": ["city"]}}]}'
+```
+
+实测：三个 `tool_use` 块（两个 `get_weather`、一个 `get_local_time`），`stop_reason` 为 `tool_use`。下一轮把 assistant
+消息的全部内容块原样带上（`thinking`、`tool_use`），再发一条 user 消息，每个 `tool_use` 对应一个 `tool_result` 块
+（`tool_use_id`，`content` 为字符串）；实测下一轮的回答用上了三个结果。开 thinking、两次工具调用各自依赖上一次结果的
+agent 循环，三轮后给出最终回答，每轮都把之前的 `thinking` 块发回。
+
+**图片**（打开图片时）：`image` 块的 `source` 用 `base64`，或用 `url`（由 balancer 下载）：
+
+```bash
+IMG=$(base64 -w0 /path/to/picture.jpg)
+curl -s $U/v1/messages -H 'Content-Type: application/json' -d '{"model": "'$M'", "max_tokens": 256,
+  "messages": [{"role": "user", "content": [
+    {"type": "image", "source": {"type": "base64", "media_type": "image/jpeg", "data": "'$IMG'"}},
+    {"type": "text", "text": "图里是什么？用一句话回答。"}]}]}'
+```
+
+user 消息 `tool_result` 里的图片同样可用。SGLang 会丢掉的位置上的图片（`system` 里、system 消息里、assistant 消息的
+`tool_result` 里、更深的嵌套里、`file` 类型的来源）返回 400 `image not deliverable: <位置>`。
+
+**Python**（`anthropic`；这个版本的 SDK 没有 `temperature` 参数，所以放进 `extra_body`）：
+
+```python
+import anthropic
+
+client = anthropic.Anthropic(base_url="http://127.0.0.1:8000", api_key="EMPTY")   # 服务不校验 key
+m = client.messages.create(
+    model="deepseek-ai/DeepSeek-V4.1-Flash", max_tokens=4096, extra_body={"temperature": 0},
+    thinking={"type": "enabled", "budget_tokens": 2048},
+    messages=[{"role": "user", "content": "What is 17 + 26? Answer with just the number."}])
+for block in m.content:
+    print(block.type, block.thinking if block.type == "thinking" else block.text)
+
+with client.messages.stream(model="deepseek-ai/DeepSeek-V4.1-Flash", max_tokens=64,
+                            messages=[{"role": "user", "content": "说出中国的三条河。"}]) as stream:
+    for text in stream.text_stream:
+        print(text, end="", flush=True)
+```
+
+`/v1/messages/count_tokens` 对同样的请求体（不带 `max_tokens`）返回 `{"input_tokens": N}`；我们核对的 4 个用例里，N 都
+等于同一段对话经 chat 时的 prompt 长度。
+
+### OpenAI Responses（`/v1/responses`）
+
+**一次响应**（`input` 是字符串或输入项列表；加 `"stream": true` 为流式）：
+
+```bash
+curl -s $U/v1/responses -H 'Content-Type: application/json' -d '{"model": "'$M'", "max_output_tokens": 66,
+  "temperature": 0, "input": "What is the capital of France? Answer in one word."}'
+```
+
+实测：`status` 为 `completed`，一个 `message` 项，它的 `output_text` 是 `Paris`，`usage.input_tokens` 为 16。回答是
+`output` 里 `message` 项的 `output_text`；`status` 是 `completed`、`incomplete`（到达输出上限）或 `failed`。
+`max_output_tokens` 比 chat 的 `max_tokens` 多算 2 个 token（这里的 66 最多生成 64 个 token）。流式时先是
+`response.created`、`response.in_progress`，然后是每个输出项的事件，最后是 `response.completed`。`model` 字段必须是
+`deepseek-ai/DeepSeek-V4.1-Flash` 或不填（其他名字返回 404）。
+
+**推理**：带 `reasoning` 对象就打开 thinking（`effort` 缺省为 `medium`，即服务端的 75；`"effort": "none"` 保持关闭）。
+推理内容以 `reasoning` 项在 `message` 项之前返回，文字在 `content[].text`（类型 `reasoning_text`），请求
+`"summary": "auto"` 时也在 `summary` 里：
+
+```bash
+curl -s $U/v1/responses -H 'Content-Type: application/json' -d '{"model": "'$M'", "max_output_tokens": 4096,
+  "temperature": 0, "reasoning": {"effort": "high"}, "input": "What is 17 + 26? Answer with just the number."}'
+```
+
+实测：一个 37 个字符的 `reasoning` 项，然后是 `message` 项 `43`。
+
+**函数工具**（Responses 格式：每个工具的 `name`、`parameters` 在顶层）：
+
+```bash
+curl -s $U/v1/responses -H 'Content-Type: application/json' -d '{"model": "'$M'", "max_output_tokens": 1026,
+  "temperature": 0,
+  "input": "What is the weather in Beijing and in Shanghai right now, and what time is it in Tokyo? Use the tools; call them all at once.",
+  "tools": [
+    {"type": "function", "name": "get_weather", "description": "Get the current weather of a city.",
+     "parameters": {"type": "object", "properties": {"city": {"type": "string"}, "unit": {"type": "string", "enum": ["celsius", "fahrenheit"]}}, "required": ["city"]}},
+    {"type": "function", "name": "get_local_time", "description": "Get the current local time of a city.",
+     "parameters": {"type": "object", "properties": {"city": {"type": "string"}}, "required": ["city"]}}]}'
+```
+
+实测：三个 `function_call` 项（两个 `get_weather`、一个 `get_local_time`），没有 `message` 项。请求里有工具时，SGLang
+把回答文字攒到出现工具调用或结束时才发（流式时文字一次到达，不是逐 token 到达）。
+
+**无服务端状态的多轮**：服务端什么都不存（`store` 接受但忽略；`previous_response_id` 和 `background` 返回 400，
+`GET /v1/responses/{id}` 和它的 `cancel` 也返回 400，报错 `Response store is disabled. ...`）。每一轮都发完整的对话：
+之前的 `input` 项，上一次响应的 `output` 项原样带上（`reasoning`、`function_call`、`message`），再给每个调用一个
+`{"type": "function_call_output", "call_id": "<该调用的 call_id>", "output": "<结果字符串>"}`。实测：上面的工具对话按
+这种方式带上三个结果重放，以 `completed` 结束，回答用上了三个结果。
+
+**图片**（打开图片时）：`input_image` 的 `image_url` 用 data URL，或用 balancer 下载的 `http(s)` URL：
+
+```bash
+curl -s $U/v1/responses -H 'Content-Type: application/json' -d '{"model": "'$M'", "max_output_tokens": 258,
+  "input": [{"type": "message", "role": "user", "content": [
+    {"type": "input_image", "image_url": "data:image/jpeg;base64,'$IMG'"},
+    {"type": "input_text", "text": "图里是什么？用一句话回答。"}]}]}'
+```
+
+只有 `file_id` 的 `input_image`，以及 `system`、`developer` 消息里或工具输出里的图片，返回 400
+`image not deliverable: <位置>`。
+
+**Python**（`openai`）：
+
+```python
+from openai import OpenAI
+
+client = OpenAI(base_url="http://127.0.0.1:8000/v1", api_key="EMPTY")   # 服务不校验 key
+r = client.responses.create(
+    model="deepseek-ai/DeepSeek-V4.1-Flash", max_output_tokens=4096, temperature=0,
+    reasoning={"effort": "high"}, input="What is 17 + 26? Answer with just the number.")
+print([item.type for item in r.output])   # ['reasoning', 'message']
+print(r.output_text)
+
+stream = client.responses.create(model="deepseek-ai/DeepSeek-V4.1-Flash", max_output_tokens=66, stream=True,
+                                 input="说出中国的三条河。")
+for event in stream:
+    if event.type == "response.output_text.delta":
+        print(event.delta, end="", flush=True)
+```
+
+### 与 chat 的行为对比
+
+缺省值都是 SGLang 的，与 GPU 上相同；本部署一项都没改。
+
+| | chat | messages | responses |
+|---|---|---|---|
+| 不传时是否思考 | 否 | 否 | 否 |
+| 打开思考 | `chat_template_kwargs.thinking: true`，或任一非 `none` 的 `reasoning_effort` | `thinking.type: enabled`（`budget_tokens` ≥ 1024，不执行）或 `adaptive` | 带 `reasoning` 对象（`effort` 缺省 `medium`，即 75） |
+| 只给强度、不开思考 | 顶层 `reasoning_effort` 会打开思考 | `output_config.effort` **不会**打开思考，也不渲染强度 | `reasoning.effort` 会打开思考 |
+| 输出上限 | `max_tokens` / `max_completion_tokens`，可省 | `max_tokens`，必填 | `max_output_tokens` − 2，可省 |
+| 不给 temperature | 1.0（1214 没有 `generation_config.json`） | 1.0 | 0.7 |
+| model 名 | 不校验 | 不校验，响应回显请求的名字 | `deepseek-ai/DeepSeek-V4.1-Flash` 或不填，否则 404 |
+| API key | 本部署没有；设了 `--api-key` 时只认 `Authorization: Bearer` | 同左；`x-api-key` 不检查也不转发 | 同左 |
+| 服务端状态 | 无 | 无 | 无（`store` 忽略；`previous_response_id`、`background` 400） |
+| 停止原因 | `stop` / `length` / `tool_calls` | `end_turn` / `max_tokens` / `tool_use`；命中 `stop_sequences` 报 `end_turn` | `completed` / `incomplete` / `failed` |
+| 最后一条是 assistant 消息 | 按 user 渲染（不设 `continue_final_message` 时） | 同 chat，不是 Anthropic 的"预填续写" | 同 chat |
+| 带工具时的流式 | 逐 token | 逐 token | 回答文字攒到出现工具调用或结束时才发 |
+
+### 实测影响
+
+AgentX c16，3600 秒，压测模式（同第 9 步），只有文本请求：
+
+| 配置 | 输出 tok/s | TPOT p50（ms） | 交互 p50 | TTFT 均值（s） | TTFT p90（s） | 客户端错误 |
+|---|---:|---:|---:|---:|---:|---:|
+| 第 0 层，不加 parser 参数（第 9 步的表） | 567.70 | 9.89 | 101.13 | 0.856 | 1.501 | 0 |
+| 第 0 层，加 parser 参数 | 569.27 | 9.82 | 101.81 | 0.883 | 1.566 | 1 |
+| 第 1 层，关掉图片 | 568.12 | 9.85 | 101.48 | 0.874 | 1.519 | 3 |
+| 第 1 层，打开图片 | 567.87 | 9.82 | 101.84 | 0.887 | 1.578 | 0 |
+
+客户端错误都是 1 个 token 回答为空的 warm-up 请求（[限制](#限制)）。带图请求（一张新图加一个短问题，经 balancer；对照的
+文本请求 prompt 长度相同）：
+
+| | 大 1302×1302（994 个图片 token） | 中 1024×768（496） | 小 544×544（184） |
+|---|---:|---:|---:|
+| 并发 1 的 TTFT p50，带图 / 文本（s） | 0.503 / 0.303 | 0.428 / 0.292 | 0.384 / 0.283 |
+| 并发 16 的请求/秒，带图 / 文本（输出 64 个 token） | 3.80 / 4.64（0.82） | 4.22 / 4.82（0.88） | 4.54 / 5.09（0.89） |
+| 并发 16 的 TPOT p50，带图 / 文本（ms） | 15.1 / 12.4 | 15.1 / 12.2 | 15.6 / 12.3 |
+| 并发 16 的 TTFT p90，带图 / 文本（s） | 3.27 / 2.80 | 2.95 / 2.71 | 2.65 / 2.53 |
+
+- 打开图片时的精度（各 200 题子集，不开思考，贪心）：DocVQA ANLS 0.964（去掉图片 0.037），MMMU-Pro 0.585（去掉图片
+  0.355；开思考 0.77）；GSM8K 1319 题对 1279 题。
+- 两个接口在并发 1 时与 chat 对比：TTFT 中位数 0.295 秒（messages）、0.294 秒（responses），chat 0.294 秒；解码速度中位数
+  64.5、64.3 tok/s，chat 64.2；GSM8K（1,319 题）经 chat 对 1274 题，经 messages 1276 题，经 responses 1277 题。
+- 全部实测数字：[results/README.md 第 9 节](results/README.md#9-layer-1)。
+
+### 关掉或回退
+
+| 目标 | 两台节点 | 之后 |
+|---|---|---|
+| 只用文本，保留第 1 层代码 | `bash scripts/set_vision.sh off` | 重启服务 |
+| 保留第 1 层代码，不要 `/v1/responses` | `bash scripts/set_api.sh off`（去掉那两行；目录改名为 `openai_pkg.off`） | 重启服务 |
+| 回到第 0 层 | `bash scripts/set_vision.sh off && bash scripts/apply_patches.sh --revert`（`--revert` 自己会先运行 `set_api.sh off`） | 重启服务（程序要重新编译） |
+| 查看当前在哪一层 | `bash scripts/apply_patches.sh --status` | |
+
+补丁改了什么、请求限制、验证结果、全部实测数字和限制：[patches/layer1/README.zh-CN.md](patches/layer1/README.zh-CN.md)。
 
 ## 停止、重启和恢复
 
@@ -575,19 +942,35 @@ curl -s $U/v1/chat/completions -H 'Content-Type: application/json' -d '{"model":
 
 ## 限制
 
-- **图片输入需要第 1 层**（[图片输入](#图片输入可选第-1-层)）。在第 0 层，以及第 1 层关掉图片时，chat 消息里带
-  `image_url` 返回 HTTP 400（"Model only supports text input"）；原生 `/generate` 接口接受 `image_data` 并返回 200，
-  但**图片会被悄悄丢掉**（输出和 prompt token 数与不带图时相同）。打开图片后，两者都会使用图片。
-- **第 1 层图片输入的限制**（[详情](patches/01-vision/README.zh-CN.md#已知限制)）：并发 16、每个请求都带图时，处理量是
-  同长度文本请求的 0.67–0.70；AgentX c16 旁边每 5 秒 1 个带图请求时，TTFT p90 从 1.536 秒升到 1.754 秒；节点只接受
-  内联图片（URL 由 balancer 下载，只允许公网地址）；每个请求最多 64 张图、128,000,000 像素；不支持视频和音频。测试中
-  prefill 在首 token 采样遇到 NaN/inf logits 后重启过一次（5,079 个请求返回 502，之后 58,067 个请求没有复现）：客户端
-  遇到 502 应重试。
-- 开 reasoning parser 和思考时，只生成 1 个 token 的回答可能为空（这个 token 是 `</think>`）或是"�"（多字节字符的前
-  半个）。第 1 层的 AgentX 运行里，压测客户端把 1–2 个这样的 warm-up 请求记为错误。
+- **图片输入需要第 1 层并打开图片**（[第 1 层](#第-1-层图片messages-和-responses-接口)）。在第 0 层，以及第 1 层
+  关掉图片时，chat 消息里带 `image_url` 返回 HTTP 400（"Model only supports text input"）；原生 `/generate` 接口接受
+  `image_data` 并返回 200，但**图片会被悄悄丢掉**（输出和 prompt token 数与不带图时相同）。打开图片后，两者都会使用图片。
+- **图片输入的限制**（[详情](patches/layer1/README.zh-CN.md#已知限制)）：并发 16、每个请求都带图时，处理量是同长度文本
+  请求的 0.82–0.89，TPOT 高 22%–27%（带图回答的投机接受长度更低，2.53，文本 2.94–3.18，这是模型本身的特性）；AgentX
+  c16 旁边每 5 秒 1 个带图请求时，TTFT p90 从 1.563 秒升到 1.746 秒；打开图片时 prefill 每个逻辑核用掉 24 GiB 里的
+  23.0–23.4 GiB（比我们要求的 1 GiB 余量少；所有测试都没有出现显存不足）；空编译缓存时启动要 26–36 分钟
+  （`set_vision.sh on` 会设 `SGLANG_WARMUP_TIMEOUT=3600`）；节点只接受内联图片（`http(s)` URL 由 balancer 下载，只允许
+  公网地址）；每个请求最多 64 张图、128,000,000 像素。视频和音频不在模型的能力范围内：模型本身只支持文本和图片输入
+  （1214 模型卡的任务类型是 image-text-to-text；它的配置和对话模板里只有图片占位符）。
+- **首 token 采样时 logits 含 NaN/inf**：测试中出现过两次，原因不明；按同样的流量回放都没有复现。第 1 层的 prefill 在
+  采样前检查 logits：这样的请求以 HTTP 5xx 失败（两个请求一起算时两个都失败），服务继续运行，现场存在
+  `DSV41_PF_NONFINITE_DIR` 下（缺省 `/mnt/nvme/dsv41/prefill/nonfinite`；见[第 1 层](#第-1-层图片messages-和-responses-接口)）。
+  客户端遇到 5xx 应重试。第 0 层没有这项检查：同样的情况会让 prefill 的 scheduler 停掉（我们的测试里约 3 分钟后才恢复
+  服务，5,079 个请求返回 HTTP 502）。
+- 用第 4 步的 parser 参数时，如果回答只生成了 1 个 token，而这个 token 是 `</think>`、多字节字符的前半个或 `\n\n`，
+  回答为空（没有 `content`，也没有 `reasoning_content`，`finish_reason` 为 `length`），开不开思考、流式与否都一样；GPU
+  上的 SGLang 也是这样回答。aiperf 这类压测客户端会把它记为错误：加 parser 参数的每小时 AgentX 里有 0–3 个 warm-up 请求
+  因此记为错误。只要很少几个 token 的客户端，遇到 `finish_reason: "length"` 的空回答时应按被截断处理，加大 `max_tokens`
+  再请求。
+- **新版 SDK 的严格校验会报错**（GPU 上的 SGLang 也一样）：openai SDK 3.76.1 的 `ChatCompletion.model_validate` 解析非流式
+  chat 回答时报错（SGLang 的 `metadata.weight_versions` 是列表；`model_dump()` 会打印一条序列化警告），anthropic SDK 2.25.0
+  的 `Message.model_validate` 解析开思考的非流式 Messages 回答时报错（`thinking` 块没有 `signature`）。常规的 SDK 用法
+  （`create`、流式、读取字段、`model_dump()`）不受影响：这样的 8 种用法都没有报错，也没有丢字段。
 - **不支持结构化输出 / JSON 模式**：`response_format` 带 JSON schema 返回 400（"constrained generation ... not applied
   by the Neuron device sampler"），`tool_choice: "required"` 和在 `tool_choice` 里指定函数也返回 400。`tool_choice: "auto"`
-  （默认）可用。
+  （默认）可用。第 1 层的 `/v1/messages`（`output_config.format`、`tool_choice` 为 `any` 或 `tool`）和 `/v1/responses`
+  （`text.format`、`tool_choice` 为 `required` 或指定函数）同样如此。客户端做法见
+  [结构化输出（客户端做法）](#结构化输出客户端做法)。
 - `parallel_tool_calls: false` 不会被执行。历史里的 assistant 消息带空的 `"tool_calls": []` 会返回 400：不要带这个字段。
 - **采样参数**：`temperature`、`top_p`、不超过 256 的 `top_k`、`min_p`、`seed`、`stop` 可用；`presence_penalty`、
   `frequency_penalty`、`repetition_penalty`、`logit_bias`、`n` > 1、`top_logprobs`、超过 256 的 `top_k` 返回 400。
@@ -595,8 +978,23 @@ curl -s $U/v1/chat/completions -H 'Content-Type: application/json' -d '{"model":
   `thinking: true`）。`chat_template_kwargs.enable_thinking` 不起作用。
 - 每台 decode **最多同时解码 16 个请求**（16 个 slot）；更多的请求要排队等 slot，表现为 TTFT 变长。
 - **只支持 1 prefill + 1 decode**：其他布局（更多节点、单节点）不在本教程范围内。
-- 经 balancer 测过的接口：`/v1/chat/completions`、`/generate`、`/v1/models`；`/v1/responses` 和 `/v1/messages`
-  返回 404。
+- 经 balancer 测过的接口：两层都有 `/v1/chat/completions`、`/generate`、`/v1/models`；`/v1/messages`、
+  `/v1/messages/count_tokens` 和 `/v1/responses` 需要第 1 层（[第 1 层](#第-1-层图片messages-和-responses-接口)）。
+- **Messages 和 Responses 接口**（[详情](patches/layer1/README.zh-CN.md#已知限制)）：
+  - 与 chat 不同的缺省值和行为（都与 GPU 上的 SGLang 相同）：见[与 chat 的行为对比](#与-chat-的行为对比)。Anthropic 的
+    `tool_result.is_error` 不会传给模型；`count_tokens` 把每张图算作 1 个 token。
+  - SGLang 会悄悄丢掉的图片（`system` 里、system 或 developer 消息里、assistant 消息的 `tool_result` 里、工具输出里、
+    更深的嵌套里、没有 URL 或数据的）返回 400 `image not deliverable: <位置>`。GPU 上的 SGLang 不报错、直接丢掉。
+  - 没有服务端的 Responses 状态：`previous_response_id`、`background`、`GET /v1/responses/{id}` 和 `cancel` 返回 400
+    （SGLang 在 PD 模式下不保存响应）。
+  - `reasoning.encrypted_content` 每个请求最多解压 16 MiB（`DSV41_API_RESPONSES_GUARD=1`；SGLang 本身没有上限）。这是产品
+    上限，不是从上下文长度推出来的。超过时返回 400 `reasoning.encrypted_content decodes to more than 16777216 bytes in one
+    request`，流式请求也一样（以 JSON 返回，在任何事件之前）。带 SGLang 前缀但解压不了的 `encrypted_content` 让整个请求
+    返回 400 `invalid reasoning.encrypted_content compression ...`（实测：`... Error -3 while decompressing data:
+    incorrect data check`）；GPU 上的 SGLang 跳过这一项。服务端生成、客户端原样发回的内容不受影响。
+  - 以 `response.failed` 结束的流式 Responses 请求，balancer 不重试。实测：节点拒绝的流式请求（节点不支持的
+    `text.format`、没通过图片检查的内联图片）返回 HTTP 200，事件依次是 `response.created`、`response.in_progress`、
+    `response.failed`；图片 URL 被 balancer 拒绝的流式请求返回 HTTP 400 和 JSON 正文，不是事件流。
 - 真实接受模式下 decode 以 depth 1 运行；压测模式的排队发射（depth 2）只在合成接受下可用（插件 README "Decode v2" →
   "Known issues"）。
 - 一个请求的输出和同一步里一起解码的其他请求有关（它们一起参与 expert 选择），所以贪心输出只有在批次完全相同时才可
@@ -606,11 +1004,21 @@ curl -s $U/v1/chat/completions -H 'Content-Type: application/json' -d '{"model":
 
 ## 后续优化方向
 
-- **带图请求参与首 token 的两两配对**（第 1 层）：现在 prefill 的首 token 调用里文本请求两个一起算，带图请求一个一个算，
-  这是并发 16 时带图处理量只有文本约 0.7 的主要原因。配对需要图片程序的配对版本；预期收益是带图处理量接近同长度文本
-  请求。有一部分差距会留下：带图回答的投机接受长度更低（2.53，文本 2.94–3.18），这是模型本身的特性。
-- 采样前检查 logits 有无 NaN/inf，出现时保存该请求的输入和 logits，用来查明测试中那一次 prefill 重启的原因。
-- 开 reasoning parser 时只生成 1 个 token 的回答（为空或"�"）。
+- **带图回答解码较慢**（并发 16 时 TPOT 比文本高 22%–27%）：带图回答的投机接受长度更低。读代码核对的结果是：在图片位置
+  上，draft 层得到的输入与官方参考实现、GPU 上的 SGLang 相同，所以我们把它算作模型本身的特性；与参考实现做一次数值对照
+  可以确认。
+- **混合负载下的慢尾**（AgentX c16 旁边每 5 秒 1 个带图请求时 TTFT p90 1.746 秒，没有带图请求时 1.563 秒）：我们的诊断
+  没能分开调度和图片计算本身的影响；下一步看 prefill 怎么调度带图和文本请求。
+- **打开图片时的 prefill 显存**（每个逻辑核 24 GiB 里用掉 23.0–23.4 GiB）：减少批量读图程序的桶，或者加一个开关让带图
+  请求重新一个一个算；两种做法都要重新测带图处理量和显存。
+- **首 token logits 含 NaN/inf 的原因**：保存的现场没有记下这个请求的缓存前缀从哪里来（主机内存层还是设备、长度、这次
+  调用的分块方式）；记下以后，下一次出现时能和回放时都是有限值的情况区分开。
+- **超大请求体上的错误清理**：它在节点的事件循环上运行，耗时随请求体线性增长（在 2–8 MiB 的请求体上实测约每 MiB 0.2
+  秒）；移出事件循环就能限制其他请求的等待时间。
+- 不打算改的：1 个 token 的空回答和新版 SDK 严格校验的报错，GPU 上的 SGLang 也是这样；改了会让这套部署的回答与 SGLang
+  不同。
+
+每项改动都会在改后的代码上按同样的验收规则重新测量。
 
 ## 上生产前需要自己补的事项
 
@@ -641,6 +1049,9 @@ curl -s $U/v1/chat/completions -H 'Content-Type: application/json' -d '{"model":
 | ping 正常但 KV 交接失败（`Decode transfer failed`） | 安全组缺少指向自身的出站规则（前提条件） |
 | 每次重启都重新编译全部程序 | 代码路径变了（缓存 key 包含源码路径），或换了 `DSV41_ROOT` |
 | 日志里有 `deep C-states (C1E/C6+) disabled on 0 cpu states: POLL C1` | 正常：这个内核上的实例没有更深的空闲状态 |
+| `/v1/responses` 不可用，服务日志里有 `OpenAI Responses API (/v1/responses) disabled`（以及 `API_RESPONSES_GUARD skipped (...)`） | 服务进程没有导入 openai 2.8.0：在两台节点上运行 `bash scripts/set_api.sh on`，再重启服务。重新运行 `write_pd_env.sh` 会去掉它写的两行 |
+| 打开图片后，空缓存的第一次启动在 prefill 预热时停掉 | SGLang 的预热时限（缺省 1800 秒）比这次启动短：`pd.env` 里要有 `SGLANG_WARMUP_TIMEOUT=3600`，`set_vision.sh on` 会写入 |
+| 请求返回 HTTP 5xx，prefill 日志里有 `DSV41_NONFINITE_LOGITS` 行 | 首 token 的 logits 含 NaN 或 inf；只有这个请求失败（两个请求一起算时两个都失败），现场存在 `DSV41_PF_NONFINITE_DIR` 下。重发请求即可 |
 
 ## 仓库布局
 
@@ -660,11 +1071,12 @@ curl -s $U/v1/chat/completions -H 'Content-Type: application/json' -d '{"model":
 | [scripts/smoke.py](scripts/smoke.py)、[data/gsm8k_test_first5.json](data/gsm8k_test_first5.json) | 冒烟测试 |
 | [scripts/setup_agentx.sh](scripts/setup_agentx.sh)、[run_agentx_point.sh](scripts/run_agentx_point.sh)、[summarize_agentx.py](scripts/summarize_agentx.py) | AgentX 压测 |
 | [scripts/build_evaldata.py](scripts/build_evaldata.py) | 插件 `evals_pd.sh` 用的精度数据 |
-| [patches/01-vision/](patches/01-vision/README.zh-CN.md) | 第 1 层图片输入：基于 `6b157ec` 的 4 个补丁、`series`、`layer.env`（基础和结果 tree）、说明 |
-| [scripts/apply_patches.sh](scripts/apply_patches.sh)、[set_vision.sh](scripts/set_vision.sh) | 把插件 checkout 切到某一层；在 `pd.env` 里打开或关掉图片输入 |
+| [patches/layer1/](patches/layer1/README.zh-CN.md) | 第 1 层：基于 `6b157ec` 的 6 个补丁、`series`、`layer.env`（基础和结果 tree）、说明 |
+| [scripts/apply_patches.sh](scripts/apply_patches.sh)、[set_vision.sh](scripts/set_vision.sh)、[set_api.sh](scripts/set_api.sh) | 把插件 checkout 切到某一层；在 `pd.env` 里打开或关掉图片输入，或打开或关掉 openai 2.8.0 目录和 Responses 上限 |
+| [scripts/structured_output_example.py](scripts/structured_output_example.py) | 客户端做的结构化输出（第 7 步） |
 | [CHANGELOG.md](CHANGELOG.md) | 各层及其改动 |
 | [requirements/](requirements/) | 实测时服务 venv 和压测客户端的包清单（参考） |
-| [results/](results/) | 我们的实测：AgentX（1214 和原版模型）、精度、接口行为、耗时 |
+| [results/](results/) | 我们的实测：AgentX（1214 和原版模型）、精度、接口行为、耗时、第 1 层 |
 | [NOTICE](NOTICE)、[PROVENANCE.md](PROVENANCE.md)、[LICENSE](LICENSE) | 内容出处、第三方来源、许可证 |
 
 ## 相关资源

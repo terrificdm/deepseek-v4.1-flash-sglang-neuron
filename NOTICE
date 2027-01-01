@@ -22,9 +22,10 @@ PROVENANCE.md lists, for each part of this repository, where it comes from.
   of that commit. scripts/start_pd.sh, stop_pd.sh, prepare_node.sh and run_agentx_point.sh call its pd/ scripts;
   run_agentx_point.sh follows the logic of its agentx/agx_run.sh and agx_watch.sh, and the point metadata of its
   agentx/point_pd.env.template.
-  patches/01-vision (layer 1, image input) holds our modifications of that commit as git patches: changes to its
-  files (diffs, with a few lines of the original files as context) and new files written by us. The patches state
-  the changed files; they are licensed under the Apache License 2.0, like the files they modify.
+  patches/layer1 (layer 1: image input, the Anthropic Messages and OpenAI Responses APIs, fixes) holds our
+  modifications of that commit as git patches: changes to its files (diffs, with a few lines of the original files as
+  context) and new files written by us. The patches state the changed files; they are licensed under the Apache
+  License 2.0, like the files they modify.
 
 -------------------------------------------------------------------------------
 2. SGLang  (Apache License 2.0)
@@ -32,7 +33,8 @@ PROVENANCE.md lists, for each part of this repository, where it comes from.
 -------------------------------------------------------------------------------
   Runtime dependency, cloned by scripts/setup_node.sh at the commit the plugin pins; no SGLang source is copied.
   The deepseekv41 tool-call parser and the deepseek-v41 reasoning parser used by the launch commands are SGLang's,
-  and so is the DeepSeek-V4.1 image processor that layer 1 runs on the CPU (--image-processor-backend pil).
+  and so are the DeepSeek-V4.1 image processor that layer 1 runs on the CPU (--image-processor-backend pil) and the
+  Anthropic Messages and OpenAI Responses handlers that layer 1's balancer routes to.
 
 -------------------------------------------------------------------------------
 3. aws-neuron/nki-library  (Apache License 2.0)
@@ -74,3 +76,11 @@ PROVENANCE.md lists, for each part of this repository, where it comes from.
       (MathArena/aime_2025) from Hugging Face at pinned commits; the data is not included.
   The AgentX traces (semianalysisai/cc-traces-weka-062126, Apache License 2.0) are downloaded by
       scripts/setup_agentx.sh; they are not included.
+
+-------------------------------------------------------------------------------
+8. openai/openai-python  (Apache License 2.0)
+   https://github.com/openai/openai-python  (package openai 2.8.0 on PyPI)
+-------------------------------------------------------------------------------
+  scripts/set_api.sh downloads the openai 2.8.0 wheel from PyPI (its sha256 is pinned in config/versions.env) and
+  installs it into a directory of its own on each node, because SGLang's Responses code needs that version; it is
+  not redistributed here.

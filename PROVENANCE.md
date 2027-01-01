@@ -15,7 +15,7 @@ written or measured by us.
 | Why torch 2.14.0+cu130 and triton 3.8.0 are installed; nki-library through `NKILIB_SRC` | the plugin's `tools/dsv41/README.md`, "Prerequisites" |
 | Known issues quoted in "Limitations" (depth 1 under real acceptance, batch-dependent outputs) | the plugin's `tools/dsv41/README.md`, "Decode v2" → "Known issues" |
 | Fixes in "Troubleshooting" (locale-dependent hashes, `neuronx-cc` on `PATH`, token map in the decode store, pyarrow 27, stop retries, the venv on the DLAMI) | ours: problems we hit while following the plugin's steps on the DLAMI, and how we solved them |
-| API behaviour (tool calls, reasoning, `reasoning_effort`, images, sampling parameters, endpoints) | ours: requests against our deployment |
+| API behaviour (tool calls, reasoning, `reasoning_effort`, images, sampling parameters, endpoints, Messages and Responses) | ours: requests against our deployment; the Messages and Responses handlers and their defaults are SGLang's |
 
 ## Numbers
 
@@ -25,7 +25,7 @@ written or measured by us.
 | Published c16 re-test of a clean clone (TTFT mean 0.824 s, p90 1.435 s against 0.885 s / 1.628 s) and the clean-clone accuracy | the plugin's `tools/dsv41/README.md`, section "Re-test from a clean clone of this branch" |
 | Published accuracy of the original model with the `agx` tables (GSM8K 97.12, MMLU-Pro 85.40, AIME ×8 pooled 74.03) | the same section "With the size tables ..." and `agentx_agx.txt` (run `v2sev`) |
 | Startup times quoted from the plugin (prefill restart 8-12 min, store build ~30 min) | the plugin's `tools/dsv41/README.md` ("Known issues", "Prerequisites") |
-| All other numbers (AgentX of 1214 and of the original model, accuracy of 1214, API checks, our times) | ours, measured in December 2026 on two trn2.48xlarge with the versions in `config/versions.env`; per-point summaries in `results/agentx/` |
+| All other numbers (AgentX of 1214 and of the original model, accuracy of 1214, API checks, our times, layer 1) | ours, measured in December 2026 on two trn2.48xlarge with the versions in `config/versions.env`; per-point summaries in `results/agentx/` |
 
 ## Files
 
@@ -38,6 +38,6 @@ written or measured by us.
 | `requirements/*.txt` | ours: `pip freeze` / `uv pip freeze` of the environments we measured with |
 | `data/gsm8k_test_first5.json` | the first 5 questions of the GSM8K test split (openai/gsm8k, MIT) |
 | `results/` | ours |
-| `patches/01-vision/*.patch` | ours: our changes to the plugin at `6b157ec` (image input), as `git format-patch` output; they modify plugin files and add new ones. The ViT and aligner implement the model's vision tower for the NeuronCores and were checked against the official reference code in the checkpoint's `inference/`; the image preprocessing is SGLang's |
-| `patches/01-vision/README*.md`, `series`, `layer.env`, `scripts/apply_patches.sh`, `scripts/set_vision.sh`, `CHANGELOG.md` | ours |
+| `patches/layer1/*.patch` | ours: our changes to the plugin at `6b157ec` (image input, the Messages and Responses routes, the first-token check, the error cleanup), as `git format-patch` output; they modify plugin files and add new ones. The ViT and aligner implement the model's vision tower for the NeuronCores and were checked against the official reference code in the checkpoint's `inference/`; the image preprocessing and the Messages and Responses handlers are SGLang's |
+| `patches/layer1/README*.md`, `series`, `layer.env`, `scripts/apply_patches.sh`, `scripts/set_vision.sh`, `scripts/set_api.sh`, `scripts/structured_output_example.py`, `CHANGELOG.md` | ours |
 | `LICENSE` | the Apache License 2.0 text |
