@@ -31,6 +31,10 @@ echo "vm.max_map_count=1048576" > /etc/sysctl.d/99-dsv41.conf
 sysctl -p /etc/sysctl.d/99-dsv41.conf
 cat > /usr/local/sbin/dsv41-node-tuning.sh <<'TUNE'
 #!/bin/bash
+# The AMI's /etc/sysctl.conf sets vm.max_map_count=524288 and systemd-sysctl applies it after /etc/sysctl.d at boot,
+# so the value is set again here on every boot.
+sysctl -q -w vm.max_map_count=1048576
+echo "dsv41-node-tuning: vm.max_map_count $(sysctl -n vm.max_map_count)"
 n=0
 for d in /sys/devices/system/cpu/cpu[0-9]*/cpuidle/state[0-9]*; do
   case "$(cat $d/name 2>/dev/null)" in C1E|C6|C6*|C7*|C8*|C10*) echo 1 > $d/disable 2>/dev/null && n=$((n + 1)) ;; esac

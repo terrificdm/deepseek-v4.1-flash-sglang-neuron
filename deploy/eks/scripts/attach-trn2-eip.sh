@@ -5,14 +5,17 @@
 # layout is private subnets with a NAT gateway (and/or VPC endpoints), where this script is not needed.
 # Associates a free Elastic IP from TRN2_EIP_ALLOCATION_IDS to the primary interface (card 0, device 0) of every
 # running instance of the trn2 node group that has no public address yet; waits up to timeout_s (default 1200) for
-# the node group's desired count. A node replaced by the node group needs this again. Ends with ATTACH_EIP OK.
+# the node group's desired count (TRN2_DESIRED when set). A node replaced by the node group needs this again. A node
+# that booted without a public address fails nodeadm (EC2 DescribeInstances times out, about 10 min) and does not
+# join: associate the address, then reboot the instance (the reboot keeps its Capacity Block slot). Ends with ATTACH_EIP OK.
 source "$(dirname "$0")/lib.sh"
 TIMEOUT=${1:-1200}
 [ "${PUBLIC_SUBNETS:-false}" = true ] || { echo "PUBLIC_SUBNETS is not true: nothing to do"; echo ATTACH_EIP OK; exit 0; }
 [ -n "${TRN2_EIP_ALLOCATION_IDS:-}" ] || die "TRN2_EIP_ALLOCATION_IDS is empty"
 end=$(( $(date +%s) + TIMEOUT ))
 while :; do
-  desired=$($AWS eks describe-nodegroup --cluster-name "$CLUSTER_NAME" --nodegroup-name "$TRN2_NODEGROUP" --query nodegroup.scalingConfig.desiredSize --output text)
+  # TRN2_DESIRED (set by 03): right after update-nodegroup-config the node group still reports the old desired size
+  desired=${TRN2_DESIRED:-$($AWS eks describe-nodegroup --cluster-name "$CLUSTER_NAME" --nodegroup-name "$TRN2_NODEGROUP" --query nodegroup.scalingConfig.desiredSize --output text)}
   # running instances of the node group and their primary interface
   $AWS ec2 describe-instances --filters Name=tag:eks:cluster-name,Values="$CLUSTER_NAME" Name=tag:eks:nodegroup-name,Values="$TRN2_NODEGROUP" \
       Name=instance-state-name,Values=pending,running \
