@@ -369,7 +369,8 @@ aws s3 cp /tmp/SHA256SUMS ${MODEL_S3_URI}SHA256SUMS
   的下载缓存（`.cache/`）和 `__pycache__` 是工具文件，不是模型内容。
 - pod 经 `<cluster>-model-reader` 角色（第 1 步）读这个前缀；其他对象都没有权限。
 
-实测：从 S3 复制到一台节点 <!-- FILL --> 分钟。
+实测：从 S3 复制到一台节点 50 分钟（下载 43.5 分钟，sha256 校验 6.5 分钟），两台节点同时进行。同时传多个文件时约
+530 MB/s，最后只剩两个约 101 GB 的文件时每台节点约 200 MB/s。
 
 ## 第 8 步：部署 prefill、decode 和 balancer
 
@@ -406,8 +407,16 @@ balancer 没有任何 capability。
 图片输入：`EKS_ENV` 文件里 `VISION=on`（我们的实测；同[打开或关掉图片](../../README.zh-CN.md#打开或关掉图片)）。要改，设好
 `VISION`，运行 `05-deploy-workloads.sh pd`，再重启两个 PD Deployment。
 
-新节点上的启动时间（复制模型、decode store、prefill weight cache、编译）：
-<!-- FILL: 分阶段实测和总时间；编译缓存是现编译还是恢复的（恢复的要明说） -->。
+新节点上的启动时间（我们这次实测，NVMe 为空，编译缓存为空）：
+
+| 阶段 | prefill | decode |
+|---|---|---|
+| `fetch-model`（S3 复制 + sha256） | 50 分钟 | 50 分钟 |
+| `prepare` | 9 秒（token map） | 19 分钟（weight store，1.1 TB） |
+| `server` 到 Ready（prefill：weight cache 810 GB + 编译） | 43 分钟 | 8 分钟 |
+| **从 `05-deploy-workloads.sh all` 到 pod Ready** | **94 分钟** | **79 分钟** |
+
+编译缓存是在新节点上从空开始编译的，没有从备份恢复；派生缓存也没有恢复，由服务自己生成。
 同一批节点、数据仍在 NVMe 上时重启：<!-- FILL -->。
 
 ## 第 9 步：ALB

@@ -394,7 +394,9 @@ aws s3 cp /tmp/SHA256SUMS ${MODEL_S3_URI}SHA256SUMS
   The Hugging Face download cache (`.cache/`) and `__pycache__` are tool files, not model content.
 - The pods read the prefix through the `<cluster>-model-reader` role (Step 1); nothing else has access.
 
-Measured: copy from S3 to one node <!-- FILL --> min.
+Measured: copy from S3 to one node 50 min (download 43.5 min, sha256 check 6.5 min), both nodes at the same time.
+The copy ran at about 530 MB/s while many files were in flight and about 200 MB/s per node for the two ~101 GB
+files at the end.
 
 ## Step 8. Deploy prefill, decode and the balancer
 
@@ -433,8 +435,17 @@ over the image's software directories would hide it). The balancer has no capabi
 Image input: `VISION=on` in the `EKS_ENV` file (our run; as in [Images on or off](../../README.md#images-on-or-off)).
 To change it, set `VISION`, run `05-deploy-workloads.sh pd` and restart the two PD Deployments.
 
-Start times on new nodes (model copy, decode stores, prefill weight cache, compilation):
-<!-- FILL: measured per phase and total; whether the compile cache was compiled or restored (and if restored, say so plainly) -->.
+Start times on new nodes (measured in our run, empty NVMe, empty compile caches):
+
+| Phase | prefill | decode |
+|---|---|---|
+| `fetch-model` (S3 copy + sha256) | 50 min | 50 min |
+| `prepare` | 9 s (token map) | 19 min (weight stores, 1.1 TB) |
+| `server` until Ready (prefill: weight cache 810 GB + compilation) | 43 min | 8 min |
+| **pod Ready, from `05-deploy-workloads.sh all`** | **94 min** | **79 min** |
+
+The compile caches were compiled from empty on the new nodes, not restored from a backup, and no derived cache
+was restored: the servers built them.
 A restart on the same nodes with the data still on NVMe: <!-- FILL -->.
 
 ## Step 9. The ALB
