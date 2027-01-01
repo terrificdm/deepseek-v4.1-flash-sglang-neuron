@@ -179,7 +179,8 @@ AgentX c16, 3600 s, benchmark mode (as Step 9), text only:
 | Layer 0 with the parser flags | 569.27 | 9.82 | 101.81 | 0.883 | 1.566 |
 | Layer 1, images off | 568.12 | 9.85 | 101.48 | 0.874 | 1.519 |
 | Layer 1, images on | 567.87 | 9.82 | 101.84 | 0.887 | 1.578 |
-| Layer 1, images on, plus 1 image request every 5 s (958 image requests) | 567.10 | 9.89 | 101.09 | 0.951 | 1.746 |
+| Layer 1, images on, without the openai 2.8.0 directory | 567.72 | 9.82 | 101.77 | 0.886 | 1.563 |
+| Layer 1, images on, without the openai 2.8.0 directory, plus 1 image request every 5 s (958 image requests) | 567.10 | 9.89 | 101.09 | 0.951 | 1.746 |
 
 Image requests (one new image + a short question, through the balancer):
 
@@ -205,19 +206,21 @@ Image requests (one new image + a short question, through the balancer):
   2.94-3.18; the draft layers get the same input at image positions as in the official reference, a property of the
   model). Requests per second are 0.82-0.89 of text.
 - **Mixed traffic has a slower tail**: AgentX c16 plus one image request every 5 s measured TTFT p90 1.746 s against
-  1.563 s without the image requests (+12 %); throughput and TPOT stayed the same. A diagnosis run did not find the
-  cause.
+  1.563 s in the same configuration without the image requests (+12 %; the rows "Layer 1, images on, without the
+  openai 2.8.0 directory" in [Measured impact](#measured-impact)); throughput and TPOT stayed the same. A diagnosis
+  run did not find the cause.
 - **Prefill memory headroom with images on**: 23.03-23.36 GiB of 24 GiB per logical core, less than the 1 GiB of
   headroom we aim for. No test ran out of memory (including a 2-hour soak and a 300-request stress run). The cause is
   the 9 batched image programs (the prefill compile cache holds 115 programs with images on); they are compiled only
   with images on.
 - **A start with images on is long**: 26-36 minutes on empty compile caches; it needs `SGLANG_WARMUP_TIMEOUT=3600`
   (`set_vision.sh on` writes it), or SGLang's 1800 s warm-up limit stops the prefill.
-- **NaN/inf logits at first-token sampling**, cause unknown: seen twice in our tests (once in a 300 s image
-  throughput run, once in a one-hour AgentX run with images off); replays of the same traffic did not reproduce
-  either. With the check, only the affected request fails (both members of a batched call; the partner's error text
-  on the decode is SGLang's `Failed due to an unknown reason from another rank`) and the server keeps serving.
-  Clients should retry on 5xx. The saved case does not record where the cached prefix came from.
+- **NaN/inf logits at first-token sampling**, cause unknown: seen twice in our tests (once on a text request in
+  the text control round of a 300 s image throughput run, once in a one-hour AgentX run with images off); replays of
+  the same traffic did not reproduce either. With the check, only the affected request fails (both members of a
+  batched call; the partner's error text on the decode is SGLang's `Failed due to an unknown reason from another
+  rank`) and the server keeps serving. Clients should retry on 5xx. The saved case does not record where the cached
+  prefix came from.
 - **The failure notice of a streamed request can be lost**: the prefill sends it to each decode endpoint over
   SGLang's KV status channel without blocking and retries for at most 0.5 s. When the channel is down, or a message
   is taken in but never reaches the decode, the client's stream ends only at the decode's waiting timeout (3600 s

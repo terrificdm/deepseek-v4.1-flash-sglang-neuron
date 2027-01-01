@@ -229,9 +229,11 @@ No threshold or baseline was changed after a measurement. Three things were rela
   the check passed. The correction was reviewed; on the same inputs only that line changed class, and the file's
   syntax tree equals the tested one.
 
-One rule was relaxed before its first measurement: the console scripts that pip installs into the openai 2.8.0
+Two rules were relaxed before their first measurement. The console scripts that pip installs into the openai 2.8.0
 directory are compared from line 2 on, and line 1 (the interpreter path pip writes) is checked against the expected
-value.
+value. For single-node runs, whose logs are named after the run, copying the logs back for the count of non-finite
+logits may wait until before the next paired run; this changes when the logs are collected, not what is counted.
+Both changes were registered again before the measurements they affect.
 
 **Text path**
 
@@ -335,7 +337,7 @@ comparable to a published score.
 | Set | Item | What was measured | Rule |
 |---|---|---|---|
 | Image input | Image throughput at concurrency 16 | requests/s 0.82-0.89 of text and TTFT p90 +0.12 to +0.47 s (both within their bounds); TPOT 22-27 % above text | TPOT ≤ text × 1.05 |
-| Image input | Mixed traffic | TTFT p90 1.746 s; 1 client error | ≤ 1.10 × the images-on point (1.720 s); 0 errors |
+| Image input | Mixed traffic | TTFT p90 1.746 s; 1 client error | ≤ 1.10 × the images-on point in the same configuration (the row "Layer 1, images on, without the openai 2.8.0 directory" above, 1.563 s): 1.720 s; 0 errors |
 | Image input | AgentX c16 with images on | every metric within its bound; 1 client error, and 1 in the layer-0 point with the parser flags that it is compared with | 0 errors |
 | Image input | Prefill device memory | 23.03-23.36 GiB per logical core | ≤ 23.0 GiB (1 GiB headroom) |
 | Messages and Responses | Baseline check of the set | fails by its rule: it requires the image set to pass as a whole | — |

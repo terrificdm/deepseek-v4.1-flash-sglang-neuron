@@ -946,6 +946,7 @@ AgentX c16, 3600 s, benchmark mode (as Step 9), text-only traffic:
 | Layer 0 with the parser flags | 569.27 | 9.82 | 101.81 | 0.883 | 1.566 | 1 |
 | Layer 1, images off | 568.12 | 9.85 | 101.48 | 0.874 | 1.519 | 3 |
 | Layer 1, images on | 567.87 | 9.82 | 101.84 | 0.887 | 1.578 | 0 |
+| Layer 1, images on, without the openai 2.8.0 directory | 567.72 | 9.82 | 101.77 | 0.886 | 1.563 | 1 |
 
 The client errors are warm-up requests with an empty one-token answer ([Limitations](#limitations)). Image requests
 (one new image and a short question, through the balancer; the text requests have the same prompt length):
@@ -999,7 +1000,9 @@ paths).
 - **Image input** ([details](patches/layer1/README.md#known-limitations)): at concurrency 16 with every request
   carrying an image, throughput is 0.82-0.89 of text requests of the same length and TPOT 22-27 % higher (image
   answers have a lower speculative acceptance length, 2.53 against 2.94-3.18 for text, a property of the model); with
-  one image request every 5 s next to AgentX c16, TTFT p90 rose from 1.563 s to 1.746 s; with images on the prefill
+  one image request every 5 s next to AgentX c16, TTFT p90 rose from 1.563 s to 1.746 s (1.563 s is the row "Layer 1,
+  images on, without the openai 2.8.0 directory" in [Measured impact](#measured-impact), the configuration of that
+  run); with images on the prefill
   uses 23.0-23.4 GiB of the 24 GiB of each logical core (less than the 1 GiB of headroom we aim for; no test ran out
   of memory); a start on empty compile caches takes 26-36 minutes (`set_vision.sh on` sets
   `SGLANG_WARMUP_TIMEOUT=3600`); inline images only at the nodes (`http(s)` URLs are fetched by the balancer, public
@@ -1074,8 +1077,9 @@ paths).
   reference and in SGLang on GPUs, so we count it as a property of the model; a numeric comparison against the
   reference would settle it.
 - **The slower tail in mixed traffic** (TTFT p90 1.746 s with one image request every 5 s next to AgentX c16,
-  1.563 s without): our diagnosis run could not separate scheduling from the image work itself; the next step is
-  the prefill's scheduling of image and text requests.
+  1.563 s without, the row "Layer 1, images on, without the openai 2.8.0 directory" in
+  [Measured impact](#measured-impact)): our diagnosis run could not separate scheduling from the image work itself;
+  the next step is the prefill's scheduling of image and text requests.
 - **Prefill memory with images on** (23.0-23.4 GiB of 24 GiB per logical core): fewer buckets for the batched image
   programs, or a switch that computes image requests one at a time again; either needs the image throughput and the
   memory measured again.
