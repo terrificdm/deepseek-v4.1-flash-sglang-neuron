@@ -1076,18 +1076,23 @@ paths).
   length is lower. Reading the code, the draft layers get the same input at image positions as in the official
   reference and in SGLang on GPUs, so we count it as a property of the model; a numeric comparison against the
   reference would settle it.
-- **The slower tail in mixed traffic** (TTFT p90 1.746 s with one image request every 5 s next to AgentX c16,
-  1.563 s without, the row "Layer 1, images on, without the openai 2.8.0 directory" in
-  [Measured impact](#measured-impact)): our diagnosis run could not separate scheduling from the image work itself;
-  the next step is the prefill's scheduling of image and text requests.
+- **The slower tail in mixed traffic**: with one image request every 5 s added to AgentX c16 text traffic, the time to
+  first token of the slowest 10 % of text requests (TTFT p90) rose from 1.563 s to 1.746 s (1.563 s is the row "Layer 1,
+  images on, without the openai 2.8.0 directory" in [Measured impact](#measured-impact)). Image requests take prefill
+  time, so the text requests behind them wait longer; our diagnosis could not tell whether the image computation itself
+  or the order in which the prefill takes requests matters more. The next step is to look at how the prefill orders
+  image and text requests.
 - **Prefill memory with images on** (23.0-23.4 GiB of 24 GiB per logical core): fewer buckets for the batched image
   programs, or a switch that computes image requests one at a time again; either needs the image throughput and the
   memory measured again.
 - **The cause of the NaN/inf first-token logits**: the saved case does not record where the request's cached prefix
   came from (host tier or device, its length, the call's chunk plan); with that, the next case could be told apart
   from the replays that stayed finite.
-- **Error cleanup on very large request bodies**: it runs on the node's event loop in time linear in the body (about
-  0.2 s per MiB, measured on 2-8 MiB bodies); moving it off the event loop bounds the wait of other requests.
+- **Error cleanup on very large request bodies**: a malformed request gets an HTTP 400 whose text repeats part of the
+  request, and the node removes internal addresses and similar details from that text before answering. The cleanup
+  takes time in proportion to the text (about 0.2 s per MiB, measured), and it runs on the same thread that takes in
+  the other requests, so those wait meanwhile; they do not fail. Valid requests never go through it, and requests over
+  192 MiB are refused at the door. Moving the cleanup to its own thread keeps it from delaying other requests.
 - Not planned: the empty one-token answers and the strict-validation errors of newer SDKs are SGLang's behaviour on
   GPUs too; changing them would make this deployment answer differently from SGLang.
 
