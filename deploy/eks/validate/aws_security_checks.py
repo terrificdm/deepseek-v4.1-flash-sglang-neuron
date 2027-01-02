@@ -379,8 +379,11 @@ def run(a):
     rec["access_entries"] = entries
     rec["access_entries_expected"] = sorted(want_entries)
     rec["admin_access_policies"] = adm
+    # independently of ADMIN_CIDR: the only allowed range must be this host's current public IPv4 address as a /32
+    host_ip = fetch("https://checkip.amazonaws.com").decode().strip()
+    rec["endpoint"]["control_host_cidr"] = host_ip + "/32"
     C["7.e.endpoint"] = vc.get("endpointPublicAccess") is True and vc.get("publicAccessCidrs") == [a.admin_cidr] \
-        and vc.get("endpointPrivateAccess") is True
+        and a.admin_cidr == host_ip + "/32" and vc.get("endpointPrivateAccess") is True
     C["7.e.access_entries"] = len(node_role_arns) == 2 and set(entries) == want_entries and len(entries) == 3 \
         and adm_ok
 

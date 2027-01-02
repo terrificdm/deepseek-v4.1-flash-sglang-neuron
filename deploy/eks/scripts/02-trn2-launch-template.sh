@@ -12,9 +12,52 @@
 #                                       AMI) and no SubnetId (the node group sets the subnet).
 # Re-running creates a new launch template version only when the data changed. Writes TRN2_SG_ID, TRN2_LT_ID and
 # TRN2_LT_VERSION to stdout as KEY=VALUE lines at the end. Ends with TRN2_LAUNCH_TEMPLATE OK.
+# Ownership guard: before any change, a security group or launch template of these names that already exists must
+# carry the tag project=dsv41-eks that this script sets when it creates them, and the security group may allow no
+# inbound or outbound traffic beyond what this script adds (itself, default egress, tcp/22 from ADMIN_CIDR when
+# TRN2_SSH_KEY_NAME is set); otherwise it stops with TRN2_LAUNCH_TEMPLATE REFUSED and changes nothing. --check runs only
+# that guard (read-only) and ends with TRN2_LAUNCH_TEMPLATE CHECK OK.
 source "$(dirname "$0")/lib.sh"
+case "${1:-}" in --check) CHECK_ONLY=true ;; "") CHECK_ONLY=false ;; *) die "usage: 02-trn2-launch-template.sh [--check]" ;; esac
 NG_DIR=$EKS_DIR/nodegroup
 TMP=$(mktemp -d); trap 'rm -rf "$TMP"' EXIT
+
+# --- ownership guard (read-only)
+refused=0
+has_project_tag() { jq -e '(map({(.Key): .Value}) | add // {}).project == "dsv41-eks"' > /dev/null; }
+G=$($AWS ec2 describe-security-groups --filters Name=vpc-id,Values="$VPC_ID" Name=group-name,Values="$TRN2_SG_NAME" \
+  --query 'SecurityGroups[0]' --output json)
+if [ "$G" = null ]; then log "guard: security group $TRN2_SG_NAME does not exist (will be created)"
+else
+  GID=$(jq -r .GroupId <<<"$G")
+  if ! jq '.Tags // []' <<<"$G" | has_project_tag; then
+    echo "  REFUSED: security group $TRN2_SG_NAME ($GID) exists and was not created by this script (tag project=dsv41-eks missing)"
+    refused=$((refused+1))
+  else
+    # every rule must be one this script adds: all traffic to/from the group itself, default egress, optional SSH
+    ssh=$([ -n "${TRN2_SSH_KEY_NAME:-}" ] && echo true || echo false)
+    other=$(jq -c --arg g "$GID" --arg a "$ADMIN_CIDR" --argjson ssh "$ssh" '
+      def allowed($dir; $p; $f; $t; $c):   # the address rules this script adds: SSH in (optional), default egress out
+        if $dir == "in" then $ssh and $p == "tcp" and $f == 22 and $t == 22 and $c == $a else $p == "-1" and $c == "0.0.0.0/0" end;
+      def extra($dir):
+        .IpProtocol as $p | .FromPort as $f | .ToPort as $t
+        | ((.UserIdGroupPairs // [])[] | select(.GroupId != $g or $p != "-1") | {dir: $dir, proto: $p, group: .GroupId}),
+          ((.IpRanges // [])[] | select(allowed($dir; $p; $f; $t; .CidrIp) | not) | {dir: $dir, proto: $p, cidr: .CidrIp}),
+          ((.Ipv6Ranges // [])[] | {dir: $dir, proto: $p, cidr6: .CidrIpv6}),
+          ((.PrefixListIds // [])[] | {dir: $dir, proto: $p, prefix_list: .PrefixListId});
+      [(.IpPermissions[] | extra("in")), (.IpPermissionsEgress[] | extra("out"))]' <<<"$G")
+    if [ "$other" != "[]" ]; then
+      echo "  REFUSED: security group $TRN2_SG_NAME ($GID) has rules this script does not add: $other"; refused=$((refused+1))
+    else log "guard: security group $TRN2_SG_NAME ($GID) exists, owned, no other rules"; fi
+  fi
+fi
+LT_TAGS=$($AWS ec2 describe-launch-templates --filters Name=launch-template-name,Values="$TRN2_LT_NAME" --query 'LaunchTemplates[0].Tags' --output json)
+if [ "$($AWS ec2 describe-launch-templates --filters Name=launch-template-name,Values="$TRN2_LT_NAME" --query 'length(LaunchTemplates)' --output text)" = 0 ]; then
+  log "guard: launch template $TRN2_LT_NAME does not exist (will be created)"
+elif jq '. // []' <<<"$LT_TAGS" | has_project_tag; then log "guard: launch template $TRN2_LT_NAME exists, owned"
+else echo "  REFUSED: launch template $TRN2_LT_NAME exists and was not created by this script (tag project=dsv41-eks missing)"; refused=$((refused+1)); fi
+[ $refused = 0 ] || die "TRN2_LAUNCH_TEMPLATE REFUSED ($refused): nothing was changed"
+if $CHECK_ONLY; then echo TRN2_LAUNCH_TEMPLATE CHECK OK; exit 0; fi
 CLUSTER_SG=$($AWS eks describe-cluster --name "$CLUSTER_NAME" --query cluster.resourcesVpcConfig.clusterSecurityGroupId --output text)
 [ -n "$CLUSTER_SG" ] && [ "$CLUSTER_SG" != None ] || die "no cluster security group (run 01-create-cluster.sh first)"
 

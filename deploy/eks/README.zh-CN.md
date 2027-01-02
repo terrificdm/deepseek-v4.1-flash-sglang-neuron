@@ -107,7 +107,7 @@ trn2.48xlarge，2 台 m7i.xlarge CPU 节点，chart 版本见[前提条件](#前
 | 5. AgentX c16，15 分钟（只记录，不设门槛） | 已记录（第一轮） | 输出 494.9 tok/s，TPOT p50 13.28 毫秒，TTFT 均值 0.867 秒、p90 1.390 秒，成功 472 个请求，0 个错误，缓存命中率 0.961。在 decode 节点上以 Job 运行，打集群内的 balancer Service，**没有经过 ALB**，数字不能和主教程的基准表直接比较 |
 | 6. 从零开始：只用本手册的文件和命令，节点是新的，不恢复任何缓存 | **FAIL**（子项 6.a） | 没有恢复派生缓存和编译缓存，由服务自己生成（prefill weight cache 869 GB，decode weight store 1176 GB）：PASS。6.a，严格的“无手册外改动”检查：未满足，见下文 |
 | 7. 发布前的安全检查（仓库内容、IAM、ECR、S3、endpoint、pod 权限、镜像） | **FAIL**（7.e、7.h） | `validate/security_scan.sh`、`aws_security_checks.sh`、`image_scan.sh`，针对从零重跑的环境：仓库内容、IAM、ECR、S3、endpoint、pod 权限、IMDSv2 和安全组通过；三个子项不通过，见下文 |
-| 仅文档：私有子网加 NAT、HTTPS、GPU 节点组、多套 PD 和多个 AZ、device plugin 备选、已有节点加入；`build_push.sh check` | 仅文档 | 没有运行 |
+| 仅文档：私有子网加 NAT（以及与之配套的 `ALB_SUBNET_IDS`）、HTTPS、GPU 节点组、多套 PD 和多个 AZ、device plugin 备选、已有节点加入；`build_push.sh check` | 仅文档 | 没有运行 |
 
 **第 4 项为什么是 FAIL。** 第一轮的滚动重启检查写的是：至少一条长流要在旧 balancer pod 的 `deletionTimestamp` 之后
 结束。Kubernetes 把这个字段设为删除请求时刻加宽限期（这里是 900 秒），到点就强制杀掉 pod，所以经旧 pod 的流不可能在
@@ -145,6 +145,18 @@ trn2.48xlarge，2 台 m7i.xlarge CPU 节点，chart 版本见[前提条件](#前
 另有两处偏差，都记在运行记录里：第 7 步是在 teardown 之前、在第一轮集群的一台 trn2 节点上跑的（控制机的磁盘对 510 GB
 太慢）；一次滚动重启运行因操作命令误停了它的日志跟踪而作废，之后重跑。
 
+**从零重跑之后的改动。** 最终评审给六个文件加了防护检查。检查只会在参数错误、或遇到不是本手册创建的同名资源时，在做任何
+改动之前让脚本停下；通过检查的运行和以前做的事完全一样。完整重建用的不是这些版本。每个文件都在从零重跑的环境上以安全
+方式运行过：
+
+| 文件 | 防护检查 | 怎么检查的 |
+|---|---|---|
+| `scripts/01-create-cluster.sh` | 除非 `ADMIN_CIDR` 是本机公网 IPv4 地址的 `/32`，否则停止（以前只给警告） | 乱填的值、一个 `/24`、`0.0.0.0/0`、一段大于 255 的地址、另一台机器的 `/32` 都在改动前停止；相符的 `/32` 在现有集群上重跑检查到 `CREATE_CLUSTER OK`。这次重跑发现 `aws-node` 检查只数了 CPU 节点，现在改为数所有节点 |
+| `iam/create-iam.sh`、`scripts/02-trn2-launch-template.sh` | 同名的角色、策略、安全组或启动模板，如果没有脚本创建时打的标签，或带有脚本不会加的策略或规则，就拒绝；`--check` 只跑这项检查 | 用 `--check` 对现有环境和一个不存在的集群名各跑一次；`02` 另外完整跑了一次（没有产生新的启动模板版本） |
+| `scripts/teardown.sh` | 启动模板、EFA 安全组、IAM 角色和控制器策略只有带这些标签才删除；其他的报告 `NOT OWNED` 并保留不动 | 用 `--plan` 对现有环境和一个不存在的集群名各跑一次 |
+| `scripts/05-deploy-workloads.sh` | ALB 的子网来自新参数 `ALB_SUBNET_IDS`（节点用私有子网时必填），必须是两个 AZ 里、有路由到互联网网关的两个子网 | 在现有集群上分别不设和设置该参数重新应用 `ingress`（Ingress 没有变化，两个目标都健康）；错误的值都在改动前停止。节点用私有子网的情况仅文档 |
+| `validate/aws_security_checks.py` | endpoint 检查还会把 `ADMIN_CIDR` 和运行检查的机器的公网 IP 对比 | 第 7 项用它重新跑过 |
+
 ## 前提条件
 
 **AWS**
@@ -156,7 +168,7 @@ trn2.48xlarge，2 台 m7i.xlarge CPU 节点，chart 版本见[前提条件](#前
   ALB 用。节点经 **NAT 网关**和/或 **VPC 终端节点**访问 AWS：ECR（`ecr.api`、`ecr.dkr`）、S3（网关终端节点）、STS 和
   EKS Auth（`eks-auth`，Pod Identity 用）。有些镜像来自其他镜像仓库（Neuron chart 和控制器来自 Amazon ECR Public，DRANET 来自 EKS 的 chart
   镜像仓库），需要 NAT 网关（或者先复制到你自己的 ECR）。
-  设 `PUBLIC_SUBNETS=false`。
+  设 `PUBLIC_SUBNETS=false`，并把 `ALB_SUBNET_IDS` 设为那两个公有子网。这种做法仅文档。
 - **我们这次验证实际用的做法**：测试 VPC 只有公有子网、没有 NAT 网关（`PUBLIC_SUBNETS=true`）。用多个网络接口启动的
   实例，EC2 不给它分配公网 IPv4 地址，所以每台 trn2 节点的主接口都关联了一个 Elastic IP
   （[scripts/attach-trn2-eip.sh](scripts/attach-trn2-eip.sh)，*仅用于验证*的步骤）。CPU 节点从子网拿公网地址。生产环境
@@ -208,7 +220,8 @@ bash deploy/eks/scripts/install-tools.sh          # INSTALL_TOOLS OK
 | `VPC_ID`、`PD_AZ`、`PD_SUBNET_ID` | VPC；Capacity Block 所在 AZ 和该 AZ 的子网（CPU 和 trn2 节点都放这里） |
 | `ALT_AZ`、`ALT_SUBNET_ID` | 第二个 AZ 和子网（集群和 ALB 都需要两个 AZ） |
 | `PUBLIC_SUBNETS` | 私有子网加 NAT 填 `false`（推荐）；公有子网做法填 `true` |
-| `ADMIN_CIDR` | 唯一能访问集群 API endpoint 和 ALB 的地址段 |
+| `ALB_SUBNET_IDS` | ALB 用的两个 AZ 的公有子网，逗号分隔；`PUBLIC_SUBNETS=false` 时必填；留空 = `ALT_SUBNET_ID,PD_SUBNET_ID` |
+| `ADMIN_CIDR` | 唯一能访问集群 API endpoint 和 ALB 的地址：运行这些脚本的机器的公网 IPv4 地址，写成 `/32`（不是的话 `01-create-cluster.sh` 会停止） |
 | `CPU_INSTANCE_TYPE`、`CPU_NODES` | CPU 节点组（m7i.xlarge × 2） |
 | `TRN2_INSTANCE_TYPE`、`TRN2_NODES`、`TRN2_CAPACITY_RESERVATION_ID` | trn2 节点组和 Capacity Block ID |
 | `TRN2_SSH_KEY_NAME` | 可选的应急 SSH 密钥；设了之后 22 端口只对 `ADMIN_CIDR` 开放 |
@@ -242,6 +255,9 @@ bash deploy/eks/iam/create-iam.sh            # CREATE_IAM OK
 每个 Pod Identity 信任策略只接受本账号、本集群的 EKS Pod Identity 服务，并且只接受那一个命名空间和 service account。
 集群服务角色由 eksctl 创建。
 
+在做任何改动之前，脚本会拒绝已经存在、但没有它的标签（`project=dsv41-eks`、`eks-cluster=<cluster>`）或带有它不授予的
+策略的同名角色或策略（`CREATE_IAM REFUSED`）。`create-iam.sh --check` 只跑这项检查。
+
 ## 第 2 步：集群和 CPU 节点组
 
 **状态：** 已实测验证（第 1 项）
@@ -254,6 +270,7 @@ aws eks update-kubeconfig --region $AWS_REGION --name $CLUSTER_NAME   # eksctl �
 [cluster/cluster.yaml.tpl](cluster/cluster.yaml.tpl)（eksctl）创建：
 
 - 你 VPC 里的 EKS 1.37 控制平面，**公网 endpoint 只放行 `ADMIN_CIDR`**，同时开私有 endpoint（节点在 VPC 内访问 API）；
+  除非 `ADMIN_CIDR` 是本机公网 IP 的 `/32`，脚本一开始就会停止；
 - 只用 **EKS access entries** 认证（执行 eksctl 的身份成为集群管理员；其他主体用 access entry 添加）；用
   **EKS Pod Identity**，不用 IRSA（没有 OIDC provider）；
 - 锁定版本的托管插件：Pod Identity Agent、**VPC CNI**（`efa-only` 接口需要 1.18.5 或更高；用自己的 Pod Identity 角色）、
@@ -279,7 +296,9 @@ bash deploy/eks/scripts/02-trn2-launch-template.sh   # TRN2_LAUNCH_TEMPLATE OK
 ```
 
 它创建 EFA 安全组 `<cluster>-trn2-efa`（放行与自身之间的全部流量；EFA 两个方向都需要）和启动模板 `<cluster>-trn2`
-（[nodegroup/launch-template-data.json.tpl](nodegroup/launch-template-data.json.tpl)）：
+（[nodegroup/launch-template-data.json.tpl](nodegroup/launch-template-data.json.tpl)）。在做任何改动之前，它会拒绝没有
+标签 `project=dsv41-eks` 的同名安全组或启动模板，以及带有它不会加的规则的安全组（`TRN2_LAUNCH_TEMPLATE REFUSED`）；
+`--check` 只跑这项检查。启动模板的设置：
 
 | 设置 | 值 | 原因 |
 |---|---|---|
@@ -548,7 +567,7 @@ ALB 设置如下：
 |---|---|---|
 | `scheme` | `internet-facing` | VPC 外能访问 |
 | `inbound-cidrs` | `ADMIN_CIDR` | 只有你的地址能访问 |
-| `subnets` | `ALT_SUBNET_ID`、`PD_SUBNET_ID` | ALB 需要两个 AZ；balancer 在 `PD_AZ` |
+| `subnets` | `ALB_SUBNET_IDS`（公有子网时留空：`ALT_SUBNET_ID`、`PD_SUBNET_ID`） | ALB 需要两个 AZ 的公有子网（脚本会检查这两个子网）；balancer 在 `PD_AZ` |
 | `target-type` | `ip` | ALB 直接发给 balancer pod；pod 就绪门让新 pod 在 ALB 确认健康后才算就绪 |
 | 监听器 | HTTP 80 | HTTPS 见下文 |
 | 健康检查 | `/health`，每 10 秒 | balancer 回答时不调用服务程序 |
@@ -739,6 +758,9 @@ bash deploy/eks/scripts/teardown.sh --yes     # 执行删除；TEARDOWN OK
 2. trn2 节点组（实例终止，NVMe 上的节点本地数据随之消失）、启动模板和 EFA 安全组；
 3. 集群，连同 CPU 节点组、插件和 Pod Identity 关联（`eksctl delete cluster`）；
 4. 第 1 步的 IAM 角色和负载均衡控制器的策略。
+
+启动模板、EFA 安全组、IAM 角色和策略只有带着脚本创建时打的标签才会删除；没有这些标签的同名资源报告 `NOT OWNED`，
+保留不动。
 
 它保留以下资源，并在开始前和结束后检查它们仍然存在：
 

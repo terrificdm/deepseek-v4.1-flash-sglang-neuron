@@ -18,7 +18,14 @@ export AWSCLI_IMAGE=${AWSCLI_IMAGE:-public.ecr.aws/aws-cli/aws-cli:2.44.11@sha25
 export PREFILL_PORT=30000 DECODE_PORT=30001 BOOTSTRAP_PORT=8998
 export STARTUP_MINUTES=${STARTUP_MINUTES:-150}; export STARTUP_PROBE_FAILURES=$(( STARTUP_MINUTES * 2 ))
 export PRESTOP_SLEEP_S=${PRESTOP_SLEEP_S:-30} BALANCER_GRACE_S=${BALANCER_GRACE_S:-900} ALB_IDLE_TIMEOUT_S=${ALB_IDLE_TIMEOUT_S:-540}
-export ALB_SUBNETS="$ALT_SUBNET_ID,$PD_SUBNET_ID" ALB_INBOUND_CIDRS=${ALB_INBOUND_CIDRS:-$ADMIN_CIDR}
+# the internet-facing ALB needs two public subnets in two AZs: ALB_SUBNET_IDS; with PUBLIC_SUBNETS=true it defaults to
+# the node subnets (ALT_SUBNET_ID,PD_SUBNET_ID, the validated layout); with private node subnets it must be set
+if [ -z "${ALB_SUBNET_IDS:-}" ]; then
+  [ "${PUBLIC_SUBNETS:-false}" = true ] || { [ "$PART" != ingress ] && [ "$PART" != all ]; } \
+    || die "PUBLIC_SUBNETS=false: set ALB_SUBNET_IDS to two public subnets in two AZs (comma separated)"
+  ALB_SUBNET_IDS="$ALT_SUBNET_ID,$PD_SUBNET_ID"
+fi
+export ALB_SUBNETS=$ALB_SUBNET_IDS ALB_INBOUND_CIDRS=${ALB_INBOUND_CIDRS:-$ADMIN_CIDR}
 DSV41_ROOT=${DSV41_ROOT:-/mnt/nvme/dsv41}   # the image's DSV41_ROOT (deploy/eks/image/Dockerfile)
 need_image() {
   [ -n "${IMAGE_URI:-}" ] || die "IMAGE_URI is empty"
@@ -72,7 +79,25 @@ deploy_balancer() {
   kubectl -n "$NAMESPACE" rollout status deployment dsv41-balancer --timeout=30m
   kubectl -n "$NAMESPACE" get pods -l app.kubernetes.io/name=dsv41-balancer -o wide
 }
+alb_subnets_public() {  # ALB_SUBNETS: two subnets of VPC_ID in two AZs, each with a default route to an internet gateway
+  local ids s rt
+  IFS=, read -ra ids <<<"$ALB_SUBNETS"
+  [ "${#ids[@]}" = 2 ] || die "ALB_SUBNET_IDS=$ALB_SUBNETS: give exactly two subnet IDs, comma separated"
+  [ "$($AWS ec2 describe-subnets --subnet-ids "${ids[@]}" --filters Name=vpc-id,Values="$VPC_ID" \
+        --query 'Subnets[].AvailabilityZone' --output text 2>/dev/null | tr '\t' '\n' | sort -u | wc -l)" = 2 ] \
+    || die "ALB_SUBNET_IDS=$ALB_SUBNETS: not two subnets of $VPC_ID in two different AZs"
+  for s in "${ids[@]}"; do
+    rt=$($AWS ec2 describe-route-tables --filters Name=association.subnet-id,Values="$s" --query 'RouteTables[0].RouteTableId' --output text)
+    [ "$rt" != None ] || rt=$($AWS ec2 describe-route-tables --filters Name=vpc-id,Values="$VPC_ID" Name=association.main,Values=true \
+      --query 'RouteTables[0].RouteTableId' --output text)
+    [ "$($AWS ec2 describe-route-tables --route-table-ids "$rt" \
+          --query "length(RouteTables[0].Routes[?DestinationCidrBlock=='0.0.0.0/0' && starts_with(GatewayId || '', 'igw-')])" --output text)" -ge 1 ] \
+      || die "ALB subnet $s has no 0.0.0.0/0 route to an internet gateway (route table $rt): an internet-facing ALB needs public subnets"
+  done
+  log "ALB subnets $ALB_SUBNETS: two AZs, both public"
+}
 deploy_ingress() {
+  alb_subnets_public
   render "$M/40-ingress.yaml.tpl" | kubectl apply -f -
   local h="" i
   for i in $(seq 1 60); do

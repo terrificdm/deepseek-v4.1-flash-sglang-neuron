@@ -120,7 +120,7 @@ There were two rounds:
 | 5. AgentX c16, 15 minutes (recorded, no threshold) | recorded (first round) | 494.9 tok/s output, TPOT p50 13.28 ms, TTFT mean 0.867 s and p90 1.390 s, 472 successful requests, 0 errors, cache hit rate 0.961. Run as a Job on the decode node against the balancer Service inside the cluster, **not through the ALB**, so the numbers are not comparable with the main tutorial's benchmark table |
 | 6. From zero: the run used only this guide's files and commands, on new nodes, with no restored caches | **FAIL** (sub-check 6.a) | no derived cache and no compile cache was restored; the servers built them (prefill weight cache 869 GB, decode weight stores 1176 GB): PASS. 6.a, the strict no-outside-change check: not met, see below |
 | 7. Security checks before publishing (repository content, IAM, ECR, S3, endpoint, pod privileges, image) | **FAIL** (7.e, 7.h) | `validate/security_scan.sh`, `aws_security_checks.sh` and `image_scan.sh` against the from-zero environment: repository content, IAM, ECR, S3, endpoint, pod privileges, IMDSv2 and security groups pass; three sub-checks fail, see below |
-| Documentation only: private subnets with NAT, HTTPS, GPU node group, more PD sets and AZs, device-plugin fallback, joining existing nodes; `build_push.sh check` | documentation only | not run |
+| Documentation only: private subnets with NAT (and `ALB_SUBNET_IDS` with them), HTTPS, GPU node group, more PD sets and AZs, device-plugin fallback, joining existing nodes; `build_push.sh check` | documentation only | not run |
 
 **Why item 4 is FAIL.** The first round's rolling-restart check said that at least one long stream must end after
 the old balancer pod's `deletionTimestamp`. Kubernetes sets that field to the delete request plus the grace period
@@ -164,6 +164,19 @@ Two more deviations, both in the run log: Step 7 ran on a trn2 node of the first
 (the control host's disk was too slow for 510 GB), and one rolling-restart run was void because an operator command
 stopped its log follower; it was run again.
 
+**Changed after the from-zero round.** The final review added guards to six files. A guard only stops a run, before
+it changes anything, on a wrong parameter or on a same-named resource this guide did not create; a run that passes
+the guards does what it did before. These exact versions did not run the full rebuild. Each was run against the
+from-zero environment in a safe mode:
+
+| File | Guard | How it was checked |
+|---|---|---|
+| `scripts/01-create-cluster.sh` | stops unless `ADMIN_CIDR` is this host's public IPv4 address as a `/32` (before, it only warned) | a garbage value, a `/24`, `0.0.0.0/0`, an octet above 255 and another host's `/32` all stopped before any change; the matching `/32` re-ran the checks on the live cluster to `CREATE_CLUSTER OK`. That re-run showed that the `aws-node` check counted only the CPU nodes; it now counts every node |
+| `iam/create-iam.sh`, `scripts/02-trn2-launch-template.sh` | refuse a same-named role, policy, security group or launch template without the tags they set when they create it, or with policies or rules they do not add; `--check` runs only the guard | `--check` against the live environment and against a cluster name that does not exist; `02` also in a full run (no new launch template version) |
+| `scripts/teardown.sh` | deletes the launch template, the EFA security group, the IAM roles and the controller policy only when they carry those tags; any other is reported `NOT OWNED` and left alone | `--plan` against the live environment and against a cluster name that does not exist |
+| `scripts/05-deploy-workloads.sh` | the ALB's subnets come from the new `ALB_SUBNET_IDS` (required with private node subnets) and must be two subnets in two AZs with a route to an internet gateway | `ingress` re-applied on the live cluster with the parameter unset and set (Ingress unchanged, both targets healthy); wrong values stopped before any change. With private node subnets it is documentation only |
+| `validate/aws_security_checks.py` | the endpoint check also compares `ADMIN_CIDR` with the checking host's public IP | item 7 ran again with it |
+
 ## Prerequisites
 
 **AWS**
@@ -176,7 +189,7 @@ stopped its log follower; it was run again.
   for ECR (`ecr.api`, `ecr.dkr`), S3 (gateway endpoint), STS and EKS Auth (`eks-auth`, used by Pod Identity). Some images
   come from other registries (Amazon ECR Public for the Neuron chart and the controller, the EKS chart registry for
   DRANET), which needs the NAT gateway (or copy them into your own ECR). Set
-  `PUBLIC_SUBNETS=false`.
+  `PUBLIC_SUBNETS=false` and `ALB_SUBNET_IDS` to the two public subnets. This layout is documentation only.
 - **What our validation used instead**: the test VPC had public subnets only and no NAT gateway
   (`PUBLIC_SUBNETS=true`). EC2 gives no public IPv4 address to an instance launched with more than one network
   interface, so each trn2 node got an Elastic IP on its primary interface
@@ -232,7 +245,8 @@ bash deploy/eks/scripts/install-tools.sh          # INSTALL_TOOLS OK
 | `VPC_ID`, `PD_AZ`, `PD_SUBNET_ID` | the VPC; the AZ of the Capacity Block and its subnet (CPU and trn2 nodes go there) |
 | `ALT_AZ`, `ALT_SUBNET_ID` | a second AZ and subnet (the cluster and the ALB need two AZs) |
 | `PUBLIC_SUBNETS` | `false` for private subnets with NAT (recommended); `true` for the public-subnet variant |
-| `ADMIN_CIDR` | the only address range that reaches the cluster API endpoint and the ALB |
+| `ALB_SUBNET_IDS` | the ALB's two public subnets in two AZs, comma separated; required with `PUBLIC_SUBNETS=false`; empty = `ALT_SUBNET_ID,PD_SUBNET_ID` |
+| `ADMIN_CIDR` | the only address that reaches the cluster API endpoint and the ALB: the public IPv4 address of the host that runs the scripts, as a `/32` (`01-create-cluster.sh` stops otherwise) |
 | `CPU_INSTANCE_TYPE`, `CPU_NODES` | CPU node group (m7i.xlarge × 2) |
 | `TRN2_INSTANCE_TYPE`, `TRN2_NODES`, `TRN2_CAPACITY_RESERVATION_ID` | trn2 node group and the Capacity Block ID |
 | `TRN2_SSH_KEY_NAME` | optional break-glass SSH key; port 22 then opens to `ADMIN_CIDR` only |
@@ -266,6 +280,10 @@ bash deploy/eks/iam/create-iam.sh            # CREATE_IAM OK
 Each Pod Identity trust policy accepts only the EKS Pod Identity service for this account and this cluster, and only
 the one namespace and service account. eksctl creates the cluster service role.
 
+Before it changes anything, the script refuses a role or policy of these names that already exists without its
+tags (`project=dsv41-eks`, `eks-cluster=<cluster>`) or with a policy it does not grant (`CREATE_IAM REFUSED`).
+`create-iam.sh --check` runs only that check.
+
 ## Step 2. Cluster and CPU node group
 
 **Status:** validated live (item 1)
@@ -278,7 +296,7 @@ aws eks update-kubeconfig --region $AWS_REGION --name $CLUSTER_NAME   # if eksct
 [cluster/cluster.yaml.tpl](cluster/cluster.yaml.tpl) (eksctl) creates:
 
 - the EKS 1.37 control plane in your VPC, **public endpoint limited to `ADMIN_CIDR`**, private endpoint on (nodes
-  reach the API inside the VPC);
+  reach the API inside the VPC); the script stops first unless `ADMIN_CIDR` is this host's public IP as a `/32`;
 - authentication by **EKS access entries** only (the identity that runs eksctl becomes cluster admin; add other
   principals as access entries); **EKS Pod Identity** instead of IRSA (no OIDC provider);
 - the managed add-ons, pinned: Pod Identity Agent, **VPC CNI** (1.18.5 or later is needed for `efa-only` interfaces;
@@ -306,7 +324,10 @@ bash deploy/eks/scripts/02-trn2-launch-template.sh   # TRN2_LAUNCH_TEMPLATE OK
 ```
 
 It creates the EFA security group `<cluster>-trn2-efa` (all traffic to and from itself; EFA needs both directions)
-and the launch template `<cluster>-trn2` ([nodegroup/launch-template-data.json.tpl](nodegroup/launch-template-data.json.tpl)):
+and the launch template `<cluster>-trn2` ([nodegroup/launch-template-data.json.tpl](nodegroup/launch-template-data.json.tpl)).
+Before it changes anything, it refuses a same-named security group or launch template without the tag
+`project=dsv41-eks`, or a security group with rules it does not add (`TRN2_LAUNCH_TEMPLATE REFUSED`); `--check` runs
+only that check. The launch template's settings:
 
 | Setting | Value | Why |
 |---|---|---|
@@ -604,7 +625,7 @@ Balancer Controller creates an ALB with:
 |---|---|---|
 | `scheme` | `internet-facing` | reachable from outside the VPC |
 | `inbound-cidrs` | `ADMIN_CIDR` | only your addresses reach it |
-| `subnets` | `ALT_SUBNET_ID`, `PD_SUBNET_ID` | an ALB needs two AZs; the balancers run in `PD_AZ` |
+| `subnets` | `ALB_SUBNET_IDS` (empty with public subnets: `ALT_SUBNET_ID`, `PD_SUBNET_ID`) | an ALB needs two public subnets in two AZs (the script checks both); the balancers run in `PD_AZ` |
 | `target-type` | `ip` | the ALB sends to the balancer pods directly; pod readiness gates hold a new pod until the ALB sees it healthy |
 | listener | HTTP 80 | see HTTPS below |
 | health check | `/health`, every 10 s | the balancer answers without calling the servers |
@@ -817,6 +838,9 @@ bash deploy/eks/scripts/teardown.sh --yes     # deletes; TEARDOWN OK
    the EFA security group;
 3. the cluster with the CPU node group, the add-ons and the Pod Identity associations (`eksctl delete cluster`);
 4. the IAM roles of Step 1 and the load balancer controller policy.
+
+It deletes the launch template, the EFA security group, the IAM roles and the policy only when they carry the tags
+the scripts set when they create them; a same-named resource without them is reported `NOT OWNED` and left alone.
 
 It keeps, and checks before and after that they still exist:
 

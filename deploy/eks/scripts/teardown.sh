@@ -10,6 +10,9 @@
 #     2. the trn2 node group (its instances terminate), then the launch template and the EFA security group
 #     3. the cluster with the CPU node group, the add-ons and the Pod Identity associations (eksctl delete cluster)
 #     4. the IAM roles of iam/create-iam.sh and the load balancer controller policy
+# Ownership: the launch template, the EFA security group, the IAM roles and the controller policy are deleted only when
+# they carry the tags the deploy/eks scripts set when they create them (project=dsv41-eks; IAM also
+# eks-cluster=<cluster>); a same-named resource without them is left alone and reported as NOT OWNED.
 # --plan is read-only: it prints what would be deleted and what is kept. --yes deletes, then checks that the kept
 # resources are still there. kubectl must point at this cluster (checked). Ends with TEARDOWN OK or TEARDOWN PLAN OK.
 source "$(dirname "$0")/lib.sh"
@@ -30,6 +33,11 @@ kept() {   # the resources teardown must not touch; every one must still exist
   done
   return $bad
 }
+
+tags_owned() {  # [cluster] ; tags JSON on stdin -> true when project=dsv41-eks (and eks-cluster=cluster when given)
+  jq -e --arg c "${1:-}" '(map({(.Key): .Value}) | add // {}) as $t | $t.project == "dsv41-eks" and ($c == "" or $t["eks-cluster"] == $c)' > /dev/null
+}
+not_owned() { echo "  NOT OWNED, left alone: $* (no deploy/eks ownership tags)"; }
 
 log "teardown of cluster $CLUSTER_NAME in $AWS_REGION ($($PLAN && echo plan, read-only || echo deleting))"
 kept || die "a resource teardown keeps is missing before the start: check EKS_ENV"
@@ -63,8 +71,12 @@ if NGS=$($AWS eks describe-nodegroup --cluster-name "$CLUSTER_NAME" --nodegroup-
   fi
 fi
 LT=$($AWS ec2 describe-launch-templates --filters Name=launch-template-name,Values="$TRN2_LT_NAME" --query 'LaunchTemplates[0].LaunchTemplateId' --output text 2>/dev/null || true)
+if [ -n "$LT" ] && [ "$LT" != None ] && ! $AWS ec2 describe-launch-templates --launch-template-ids "$LT" --query 'LaunchTemplates[0].Tags' --output json | jq '. // []' | tags_owned; then
+  not_owned "launch template $TRN2_LT_NAME ($LT)"; LT=None; fi
 if [ -n "$LT" ] && [ "$LT" != None ]; then log "2. launch template $TRN2_LT_NAME"; run $AWS ec2 delete-launch-template --launch-template-id "$LT" --query LaunchTemplate.LaunchTemplateName --output text; fi
 SG=$($AWS ec2 describe-security-groups --filters Name=vpc-id,Values="$VPC_ID" Name=group-name,Values="$TRN2_SG_NAME" --query 'SecurityGroups[0].GroupId' --output text)
+if [ "$SG" != None ] && ! $AWS ec2 describe-security-groups --group-ids "$SG" --query 'SecurityGroups[0].Tags' --output json | jq '. // []' | tags_owned; then
+  not_owned "security group $TRN2_SG_NAME ($SG)"; SG=None; fi
 if [ "$SG" != None ]; then
   log "2. security group $TRN2_SG_NAME"
   if $PLAN; then echo "  would run: $AWS ec2 delete-security-group --group-id $SG (retried while network interfaces of terminated instances remain)"
@@ -79,6 +91,7 @@ if $CLUSTER_UP; then log "3. cluster $CLUSTER_NAME with node group $CPU_NODEGROU
 # 4. IAM roles and the controller policy
 for r in "$CPU_NODE_ROLE" "$TRN2_NODE_ROLE" "$VPC_CNI_ROLE" "$LBC_ROLE" "$MODEL_READER_ROLE"; do
   $AWS iam get-role --role-name "$r" > /dev/null 2>&1 || continue
+  $AWS iam list-role-tags --role-name "$r" --query Tags --output json | tags_owned "$CLUSTER_NAME" || { not_owned "IAM role $r"; continue; }
   log "4. IAM role $r"
   for p in $($AWS iam list-instance-profiles-for-role --role-name "$r" --query 'InstanceProfiles[].InstanceProfileName' --output text); do
     run $AWS iam remove-role-from-instance-profile --instance-profile-name "$p" --role-name "$r"; done
@@ -89,7 +102,10 @@ for r in "$CPU_NODE_ROLE" "$TRN2_NODE_ROLE" "$VPC_CNI_ROLE" "$LBC_ROLE" "$MODEL_
   run $AWS iam delete-role --role-name "$r"
 done
 LBC_POLICY_ARN="arn:${AWS_PARTITION}:iam::${ACCOUNT_ID}:policy/${LBC_POLICY}"
-if $AWS iam get-policy --policy-arn "$LBC_POLICY_ARN" > /dev/null 2>&1; then
+if $AWS iam get-policy --policy-arn "$LBC_POLICY_ARN" > /dev/null 2>&1 \
+   && ! $AWS iam list-policy-tags --policy-arn "$LBC_POLICY_ARN" --query Tags --output json | tags_owned "$CLUSTER_NAME"; then
+  not_owned "IAM policy $LBC_POLICY"
+elif $AWS iam get-policy --policy-arn "$LBC_POLICY_ARN" > /dev/null 2>&1; then
   log "4. IAM policy $LBC_POLICY"
   for v in $($AWS iam list-policy-versions --policy-arn "$LBC_POLICY_ARN" --query 'Versions[?!IsDefaultVersion].VersionId' --output text); do
     run $AWS iam delete-policy-version --policy-arn "$LBC_POLICY_ARN" --version-id "$v"; done
