@@ -13,6 +13,8 @@
 # Ownership: the launch template, the EFA security group, the IAM roles and the controller policy are deleted only when
 # they carry the tags the deploy/eks scripts set when they create them (project=dsv41-eks; IAM also
 # eks-cluster=<cluster>); a same-named resource without them is left alone and reported as NOT OWNED.
+# The cluster and its node groups must carry the tags and settings 01 and 03 create them with, and the cluster may have
+# no other node group; otherwise the run stops with TEARDOWN REFUSED before it deletes anything.
 # --plan is read-only: it prints what would be deleted and what is kept. --yes deletes, then checks that the kept
 # resources are still there. kubectl must point at this cluster (checked). Ends with TEARDOWN OK or TEARDOWN PLAN OK.
 source "$(dirname "$0")/lib.sh"
@@ -46,6 +48,20 @@ if EP=$($AWS eks describe-cluster --name "$CLUSTER_NAME" --query cluster.endpoin
   CLUSTER_UP=true
   [ "$(kubectl config view --minify -o jsonpath='{.clusters[0].cluster.server}' 2>/dev/null)" = "$EP" ] \
     || die "kubectl does not point at $CLUSTER_NAME: aws eks update-kubeconfig --region $AWS_REGION --name $CLUSTER_NAME"
+fi
+# ownership, before anything is deleted: eksctl delete cluster deletes every node group of the cluster, so the cluster
+# and each of its node groups must be this deployment's (lib.sh cluster_guard/nodegroup_guard); otherwise the run stops
+# with TEARDOWN REFUSED and deletes nothing (the namespace, the node groups and the cluster go only with the cluster)
+if $CLUSTER_UP; then
+  cluster_guard TEARDOWN || die "cluster $CLUSTER_NAME disappeared during the check"
+  for ng in $($AWS eks list-nodegroups --cluster-name "$CLUSTER_NAME" --query nodegroups --output text); do
+    case $ng in
+      "$CPU_NODEGROUP") nodegroup_guard TEARDOWN "$ng" cpu || true ;;
+      "$TRN2_NODEGROUP") nodegroup_guard TEARDOWN "$ng" trn2 || true ;;
+      *) echo "  REFUSED: node group $ng is not one of this deployment's ($CPU_NODEGROUP, $TRN2_NODEGROUP): deleting the cluster would delete it"
+         die "TEARDOWN REFUSED: nothing was deleted" ;;
+    esac
+  done
 fi
 
 # 1. Ingress (ALB) and namespace

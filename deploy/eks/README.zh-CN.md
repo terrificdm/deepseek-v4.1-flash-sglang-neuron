@@ -145,16 +145,20 @@ trn2.48xlarge，2 台 m7i.xlarge CPU 节点，chart 版本见[前提条件](#前
 另有两处偏差，都记在运行记录里：第 7 步是在 teardown 之前、在第一轮集群的一台 trn2 节点上跑的（控制机的磁盘对 510 GB
 太慢）；一次滚动重启运行因操作命令误停了它的日志跟踪而作废，之后重跑。
 
-**从零重跑之后的改动。** 最终评审给六个文件加了防护检查。检查只会在参数错误、或遇到不是本手册创建的同名资源时，在做任何
+**从零重跑之后的改动。** 最终评审给下面这些文件加了防护检查。检查只会在参数错误、或遇到不是本手册创建的同名资源时，在做任何
 改动之前让脚本停下；通过检查的运行和以前做的事完全一样。完整重建用的不是这些版本。每个文件都在从零重跑的环境上以安全
-方式运行过：
+方式运行过。需要错误或外来资源的情况，用一个测试替身挡在 AWS CLI、kubectl、eksctl、helm 和 docker 前面：它返回改过的
+回答，并拦下所有会改动资源的调用：
 
 | 文件 | 防护检查 | 怎么检查的 |
 |---|---|---|
 | `scripts/01-create-cluster.sh` | 除非 `ADMIN_CIDR` 是本机公网 IPv4 地址的 `/32`，否则停止（以前只给警告） | 乱填的值、一个 `/24`、`0.0.0.0/0`、一段大于 255 的地址、另一台机器的 `/32` 都在改动前停止；相符的 `/32` 在现有集群上重跑检查到 `CREATE_CLUSTER OK`。这次重跑发现 `aws-node` 检查只数了 CPU 节点，现在改为数所有节点 |
-| `iam/create-iam.sh`、`scripts/02-trn2-launch-template.sh` | 同名的角色、策略、安全组或启动模板，如果没有脚本创建时打的标签，或带有脚本不会加的策略或规则，就拒绝；`--check` 只跑这项检查 | 用 `--check` 对现有环境和一个不存在的集群名各跑一次；`02` 另外完整跑了一次（没有产生新的启动模板版本） |
+| `iam/create-iam.sh`、`scripts/02-trn2-launch-template.sh` | 同名的角色、策略、安全组或启动模板，如果没有脚本创建时打的标签，或带有脚本不会加的策略或规则，就拒绝；`--check` 只跑这项检查 | 用 `--check` 对现有环境（`create-iam.sh` 拒绝了两个节点角色，它们带有脚本不会授予的策略；`02` 通过）和一个不存在的集群名（两者都通过）各跑一次；`02` 另外完整跑了一次（没有产生新的启动模板版本） |
 | `scripts/teardown.sh` | 启动模板、EFA 安全组、IAM 角色和控制器策略只有带这些标签才删除；其他的报告 `NOT OWNED` 并保留不动 | 用 `--plan` 对现有环境和一个不存在的集群名各跑一次 |
-| `scripts/05-deploy-workloads.sh` | ALB 的子网来自新参数 `ALB_SUBNET_IDS`（节点用私有子网时必填），必须是两个 AZ 里、有路由到互联网网关的两个子网 | 在现有集群上分别不设和设置该参数重新应用 `ingress`（Ingress 没有变化，两个目标都健康）；错误的值都在改动前停止。节点用私有子网的情况仅文档 |
+| `scripts/05-deploy-workloads.sh` | ALB 的子网来自新参数 `ALB_SUBNET_IDS`（节点用私有子网时必填）：至少两个子网，每个 AZ 一个，每个都有路由到互联网网关。设置了 `ALB_INBOUND_CIDRS` 时必须等于 `ADMIN_CIDR`，且 `ADMIN_CIDR` 必须是集群 endpoint 放行的地址 | 在现有集群上用默认值、设置 `ALB_SUBNET_IDS`、设置 `ALB_INBOUND_CIDRS=ADMIN_CIDR` 分别重新应用 `ingress`（Ingress 没有变化，两个目标都健康）。用测试替身：三个 AZ 的三个子网通过检查；一个子网、重复或不存在的子网、没有互联网网关路由的子网、`ALB_INBOUND_CIDRS=0.0.0.0/0` 或另一个 `/32`、与 endpoint 不一致的 `ADMIN_CIDR` 都在改动前停止。节点用私有子网的情况仅文档 |
+| `scripts/lib.sh`、`scripts/01-create-cluster.sh`、`scripts/03-create-trn2-nodegroup.sh`、`scripts/teardown.sh` | 同名的集群或节点组，只有带着这些脚本创建时的标签和设置才会被沿用或删除：集群要有标签 `project=dsv41-eks`、由 eksctl 创建、`VPC_ID`、`K8S_VERSION` 一致；节点组要有标签，节点角色、容量类型、子网 `PD_SUBNET_ID`、标签一致，trn2 的还要启动模板一致。集群里如果还有其他节点组，`teardown.sh` 也会拒绝，因为删集群会把它一起删掉。除“不存在”以外的查询错误都会让脚本停止。`03 --check` 只跑这项检查 | 现有环境：`01` 重跑到 `CREATE_CLUSTER OK`，`03 --check` 和 `teardown.sh --plan` 都通过检查。用测试替身：每种不一致、读不懂的回答、被拒绝或被限流的查询，都让 `01`、`03 2`、`teardown.sh --plan` 和 `teardown.sh --yes` 在改动前停止 |
+| `scripts/04-install-controllers.sh` | 已有的 Pod Identity 关联必须指向预期的角色、没有目标角色、带标签 `project=dsv41-eks`（否则 `INSTALL_CONTROLLERS REFUSED`）；`--check` 只跑这项检查 | 现有环境跑 `--check`：两个关联都通过。用测试替身：换了角色、缺标签、带目标角色，都让完整运行在改动前停止 |
+| `image/build_push.sh` | 已有的仓库如果属于别的账号、没有不可变 tag、没有推送时扫描或 KMS 加密，或者仓库策略允许所有人或别的账号，`repo` 和 `push` 都拒绝（`REPO REFUSED`，不推送） | 对验证用的仓库实际跑 `repo`：`REPO_OK`。用测试替身：上面每种情况都让 `repo` 和 `push` 在调用 docker 之前停止；只允许本账号和一个 AWS 服务的策略通过 |
 | `validate/aws_security_checks.py` | endpoint 检查还会把 `ADMIN_CIDR` 和运行检查的机器的公网 IP 对比 | 第 7 项用它重新跑过 |
 
 ## 前提条件
@@ -220,7 +224,7 @@ bash deploy/eks/scripts/install-tools.sh          # INSTALL_TOOLS OK
 | `VPC_ID`、`PD_AZ`、`PD_SUBNET_ID` | VPC；Capacity Block 所在 AZ 和该 AZ 的子网（CPU 和 trn2 节点都放这里） |
 | `ALT_AZ`、`ALT_SUBNET_ID` | 第二个 AZ 和子网（集群和 ALB 都需要两个 AZ） |
 | `PUBLIC_SUBNETS` | 私有子网加 NAT 填 `false`（推荐）；公有子网做法填 `true` |
-| `ALB_SUBNET_IDS` | ALB 用的两个 AZ 的公有子网，逗号分隔；`PUBLIC_SUBNETS=false` 时必填；留空 = `ALT_SUBNET_ID,PD_SUBNET_ID` |
+| `ALB_SUBNET_IDS` | ALB 用的公有子网，至少两个，每个 AZ 一个，逗号分隔；`PUBLIC_SUBNETS=false` 时必填；留空 = `ALT_SUBNET_ID,PD_SUBNET_ID` |
 | `ADMIN_CIDR` | 唯一能访问集群 API endpoint 和 ALB 的地址：运行这些脚本的机器的公网 IPv4 地址，写成 `/32`（不是的话 `01-create-cluster.sh` 会停止） |
 | `CPU_INSTANCE_TYPE`、`CPU_NODES` | CPU 节点组（m7i.xlarge × 2） |
 | `TRN2_INSTANCE_TYPE`、`TRN2_NODES`、`TRN2_CAPACITY_RESERVATION_ID` | trn2 节点组和 Capacity Block ID |
@@ -281,7 +285,9 @@ aws eks update-kubeconfig --region $AWS_REGION --name $CLUSTER_NAME   # eksctl �
 两台 CPU 节点都和 PD 在同一个 AZ，balancer 到服务程序的流量不出这个 AZ。用两台，是因为只有一台时，一次节点更新或
 故障会让 balancer 和 CoreDNS 同时停掉。
 
-脚本会检查集群、endpoint、access entry、插件、CPU 节点和 CoreDNS 的分布。模板里关闭了控制平面日志（CloudWatch）；
+脚本会检查集群、endpoint、access entry、插件、CPU 节点和 CoreDNS 的分布。已有的同名集群或 CPU 节点组必须带着脚本
+创建时的标签和设置（集群：标签 `project=dsv41-eks`、由 eksctl 创建、`VPC_ID`、`K8S_VERSION`；节点组：同样的标签、节点角色、
+容量类型、子网、标签），否则脚本在改动前停止（`CREATE_CLUSTER REFUSED`）。模板里关闭了控制平面日志（CloudWatch）；
 生产环境请打开（模板里写了怎么开）。
 
 实测（从零重跑）：15 分钟到 `CREATE_CLUSTER OK`。控制平面刚建好时 CoreDNS 显示 `DEGRADED`，要等 CPU 节点加入，
@@ -337,7 +343,9 @@ bash deploy/eks/scripts/04-install-controllers.sh    # INSTALL_CONTROLLERS OK
 
 [scripts/04-install-controllers.sh](scripts/04-install-controllers.sh) 按锁定版本安装：
 
-- 负载均衡器控制器和 PD pod 的 service account `dsv41-pd` 的 Pod Identity 关联（命名空间和 service account 在这里创建）；
+- 负载均衡器控制器和 PD pod 的 service account `dsv41-pd` 的 Pod Identity 关联（命名空间和 service account 在这里创建）。
+  这两个 service account 已有的关联必须指向预期的角色、没有目标角色、带标签 `project=dsv41-eks`，否则脚本在改动前停止
+  （`INSTALL_CONTROLLERS REFUSED`）。`--check` 只跑这项检查；
 - **AWS Load Balancer Controller**（2 个副本放在 CPU 节点上，用 Pod Identity，不用 IRSA 注解）；
 - **Neuron DRA 驱动**，按 Neuron 文档的装法：
   `helm upgrade --install neuron-helm-chart oci://public.ecr.aws/neuron/neuron-helm-chart --set "draDriver.enabled=true"`。
@@ -374,6 +382,8 @@ bash deploy/eks/scripts/03-create-trn2-nodegroup.sh 2    # TRN2_NODEGROUP OK 2/2
 [nodegroup/trn2-nodegroup.json.tpl](nodegroup/trn2-nodegroup.json.tpl) 创建托管节点组：容量类型 `CAPACITY_BLOCK`，AMI 类型
 `AL2023_x86_64_NEURON`（release 从 SSM 读取），只用 `PD_AZ` 的子网，最小 0、最大 2，用第 3 步的启动模板，标签
 `dsv41.io/pool=trn2`，污点 `aws.amazon.com/neuron=true:NoSchedule`。
+集群，以及已存在的同名节点组，必须带着第 2 步和这个脚本创建时的标签和设置，否则脚本在改动前停止
+（`TRN2_NODEGROUP REFUSED`）。`--check` 只跑这项检查。
 节点自动修复是关闭的：修复后的节点是一台新实例，NVMe 是空的（冷启动约 95 分钟，见第 8 步）；而且两台实例都在运行时，
 Capacity Block 里没有可用来替换的实例。需要换节点时手动做（见[运维](#运维)）。
 `PUBLIC_SUBNETS=true` 时它会运行 [scripts/attach-trn2-eip.sh](scripts/attach-trn2-eip.sh)（**仅用于验证**；用私有子网时
@@ -416,7 +426,8 @@ bash deploy/eks/image/build_push.sh all     # BUILD_OK ...、IMAGE_CHECK_OK、PU
   [image/setup_image.sh](image/setup_image.sh)（`scripts/setup_node.sh` 的容器版）按 `config/versions.env` 的版本安装，检查也相同；
 - 不含模型权重和节点本地数据；构建过程不加入任何凭证。镜像里的第三方包自带测试材料，其中包括 `transformers` 里的一个
   Hugging Face CI 测试令牌（见[验证情况](#验证情况)第 7 项）；
-- ECR 仓库：私有、tag 不可变、推送时扫描、KMS 加密；每次构建用新 tag。
+- ECR 仓库：私有、tag 不可变、推送时扫描、KMS 加密；每次构建用新 tag。已有的仓库如果没有这些设置、属于别的账号，或
+  策略允许所有人或别的账号，`repo` 和 `push` 会停止（`REPO REFUSED`）。
 
 把 `PUSH_OK` 打印的 `<仓库 URI>@sha256:<digest>` 写进 `EKS_ENV` 文件的 `IMAGE_URI`。`check` 要在装有 docker 的 trn2 主机上
 运行。构建机没有 Neuron 设备时，`all` 会停在 `check`；用同一个 `IMAGE_TAG` 逐步运行其余几步（见 [image/README.md](image/README.md)）：
@@ -566,8 +577,8 @@ ALB 设置如下：
 | 设置 | 值 | 原因 |
 |---|---|---|
 | `scheme` | `internet-facing` | VPC 外能访问 |
-| `inbound-cidrs` | `ADMIN_CIDR` | 只有你的地址能访问 |
-| `subnets` | `ALB_SUBNET_IDS`（公有子网时留空：`ALT_SUBNET_ID`、`PD_SUBNET_ID`） | ALB 需要两个 AZ 的公有子网（脚本会检查这两个子网）；balancer 在 `PD_AZ` |
+| `inbound-cidrs` | `ADMIN_CIDR` | 只有你的地址能访问（`ALB_INBOUND_CIDRS` 设成别的值，或 `ADMIN_CIDR` 不是集群 endpoint 放行的地址时，脚本停止） |
+| `subnets` | `ALB_SUBNET_IDS`（公有子网时留空：`ALT_SUBNET_ID`、`PD_SUBNET_ID`） | ALB 需要至少两个 AZ 的公有子网，每个 AZ 一个（脚本逐个检查）；balancer 在 `PD_AZ` |
 | `target-type` | `ip` | ALB 直接发给 balancer pod；pod 就绪门让新 pod 在 ALB 确认健康后才算就绪 |
 | 监听器 | HTTP 80 | HTTPS 见下文 |
 | 健康检查 | `/health`，每 10 秒 | balancer 回答时不调用服务程序 |
@@ -671,7 +682,7 @@ EFA，EFA 只在一个 AZ 内。
   （prefill、decode、Service、balancer）。一个 balancer Deployment 只服务一套 PD：它的 `PREFILL_URL` 和 `DECODE_URL` 指向
   这一套的 Service。
 - **其他 AZ 的一套**：在那个 AZ 建一个用该 AZ 容量的 trn2 节点组，再建一个 CPU 节点组跑它的 balancer；这套的 balancer
-  Deployment 按 `topology.kubernetes.io/zone` 选这个 AZ。把该 AZ 的子网加进 ALB 的子网。
+  Deployment 按 `topology.kubernetes.io/zone` 选这个 AZ。把该 AZ 的公有子网加进 `ALB_SUBNET_IDS`（每个 AZ 一个子网）。
 - **所有套共用一个 ALB**：给每一套的 balancer pod 打一个共同的标签，Ingress 指向一个选中它们全部的 Service。这样所有套的
   balancer 都在同一个目标组里，`least_outstanding_requests` 会把每个新请求交给（不论哪一套）在途请求最少的 balancer。
   （一条规则后面挂多个目标组时，按固定权重分流，不看负载。）ALB 可以把请求发给另一个 AZ 的 balancer；只有一套 PD 内部的
@@ -760,7 +771,8 @@ bash deploy/eks/scripts/teardown.sh --yes     # 执行删除；TEARDOWN OK
 4. 第 1 步的 IAM 角色和负载均衡控制器的策略。
 
 启动模板、EFA 安全组、IAM 角色和策略只有带着脚本创建时打的标签才会删除；没有这些标签的同名资源报告 `NOT OWNED`，
-保留不动。
+保留不动。集群和它的节点组必须带着第 2 步和第 5 步创建时的标签和设置，集群里也不能有其他节点组（删集群会把它一起
+删掉），否则脚本以 `TEARDOWN REFUSED` 停止，什么都不删。
 
 它保留以下资源，并在开始前和结束后检查它们仍然存在：
 

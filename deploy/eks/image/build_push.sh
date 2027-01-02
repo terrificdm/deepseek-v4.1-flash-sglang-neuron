@@ -8,9 +8,11 @@
 #   check  on a trn2 host: runs the finished image with one Neuron device (/dev/neuron0) and imports torch_neuronx
 #          in the serving venv (setup_image.sh check; the build itself has no device). Prints IMAGE_CHECK_OK.
 #   repo   (AWS CLI only) creates the ECR repository if it does not exist: private, immutable tags, scan on push, KMS
-#          encryption with the AWS managed key.
-#   push   logs docker in to the registry (skipped with SKIP_LOGIN=1), tags $LOCAL_IMAGE and pushes it. Prints
-#          PUSH_OK <repository URI>:<tag> <digest>.
+#          encryption with the AWS managed key. An existing repository must have these controls and no repository
+#          policy statement that allows everyone or another account; otherwise it stops with REPO REFUSED and
+#          changes nothing (fix the repository or use another ECR_REPOSITORY).
+#   push   runs the same repository check first, then logs docker in to the registry (skipped with SKIP_LOGIN=1),
+#          tags $LOCAL_IMAGE and pushes it. Prints PUSH_OK <repository URI>:<tag> <digest>.
 #   scan   (AWS CLI only) waits for the scan on push of the pushed image and prints its finding counts. docker
 #          pushes an OCI image index (the image and buildx's provenance attestation); ECR scans the image manifest
 #          in it, so the scan is looked up by that manifest's digest.
@@ -25,7 +27,8 @@
 #   LOCAL_IMAGE      local name (default dsv41-sglang-neuron:$IMAGE_TAG)
 #   SKIP_LOGIN=1     push without docker login (docker is already logged in to the registry, for example with
 #                    `aws ecr get-login-password` run on another host and piped to `docker login --password-stdin`)
-# IAM for the AWS steps: ecr:CreateRepository, ecr:DescribeRepositories, ecr:GetAuthorizationToken, the layer and image
+# IAM for the AWS steps: ecr:CreateRepository, ecr:DescribeRepositories, ecr:GetRepositoryPolicy,
+# ecr:GetAuthorizationToken, the layer and image
 # upload actions (ecr:BatchCheckLayerAvailability, ecr:InitiateLayerUpload, ecr:UploadLayerPart,
 # ecr:CompleteLayerUpload, ecr:PutImage), ecr:BatchGetImage, ecr:DescribeImages and ecr:DescribeImageScanFindings on
 # the repository.
@@ -68,21 +71,54 @@ check() {
   docker run --rm --device /dev/neuron0 "$LOCAL_IMAGE" bash /opt/dsv41-image/setup_image.sh check
 }
 
+repo_guard() {  # the repository exists, in this account, with the controls repo creates and no public or cross-account policy
+  local r pol err acct problems
+  acct=${AWS_ACCOUNT_ID:-$(aws sts get-caller-identity --query Account --output text)}
+  r=$(aws ecr describe-repositories --region "$AWS_REGION" --repository-names "$ECR_REPOSITORY" --query 'repositories[0]' --output json) \
+    || die "no ECR repository $ECR_REPOSITORY in $AWS_REGION: run build_push.sh repo first"
+  err=$(mktemp)
+  if pol=$(aws ecr get-repository-policy --region "$AWS_REGION" --repository-name "$ECR_REPOSITORY" --query policyText --output text 2> "$err"); then :
+  elif grep -q RepositoryPolicyNotFoundException "$err"; then pol='{"Statement": []}'
+  else cat "$err" >&2; rm -f "$err"; die "cannot read the repository policy of $ECR_REPOSITORY"; fi
+  rm -f "$err"
+  problems=$(jq -nr --argjson r "$r" --argjson p "$pol" --arg a "$acct" '
+    ($r | if .registryId != $a then "registry \(.registryId), expected this account" else empty end),
+    ($r | if .imageTagMutability != "IMMUTABLE" then "tag mutability \(.imageTagMutability), expected IMMUTABLE" else empty end),
+    ($r | if .imageScanningConfiguration.scanOnPush != true then "scan on push off" else empty end),
+    ($r | if (.encryptionConfiguration.encryptionType // "") | startswith("KMS") | not
+          then "encryption \(.encryptionConfiguration.encryptionType // "none"), expected KMS" else empty end),
+    ($p.Statement | if type == "array" then .[] else . end | select(.Effect == "Allow") |
+      if has("NotPrincipal") then "a policy statement allows NotPrincipal (everyone but the listed ones)"
+      elif .Principal == "*" then "a policy statement allows Principal *"
+      else ((.Principal.AWS // []) | if type == "array" then .[] else . end
+            | select(. == "*" or (test("^[0-9]{12}$") and . != $a) or (startswith("arn:") and (split(":")[4] != $a)))
+            | "a policy statement allows \(if . == "*" then "AWS *" else "another account" end)")
+      end)') || die "cannot read the settings of $ECR_REPOSITORY"
+  if [ -n "$problems" ]; then
+    sed "s/^/  REFUSED: ECR repository $ECR_REPOSITORY: /" <<<"$problems"
+    die "REPO REFUSED: nothing was changed or pushed (fix the repository or use another ECR_REPOSITORY)"
+  fi
+}
+
 repo() {
   : "${AWS_REGION:?set AWS_REGION}"
   if aws ecr describe-repositories --region "$AWS_REGION" --repository-names "$ECR_REPOSITORY" > /dev/null 2>&1; then
-    echo "REPO_OK $ECR_REPOSITORY exists"
+    repo_guard
+    echo "REPO_OK $ECR_REPOSITORY exists (immutable tags, scan on push, KMS, no public or cross-account policy)"
   else
     log "creating the ECR repository $ECR_REPOSITORY"
     aws ecr create-repository --region "$AWS_REGION" --repository-name "$ECR_REPOSITORY" \
       --image-tag-mutability IMMUTABLE --image-scanning-configuration scanOnPush=true \
       --encryption-configuration encryptionType=KMS > /dev/null
+    repo_guard
     echo "REPO_OK $ECR_REPOSITORY created"
   fi
 }
 
 push() {
   local reg uri out digest
+  : "${AWS_REGION:?set AWS_REGION}"
+  repo_guard
   reg=$(registry); uri=$reg/$ECR_REPOSITORY
   docker image inspect "$LOCAL_IMAGE" > /dev/null || die "no local image $LOCAL_IMAGE: run build first"
   if [ "${SKIP_LOGIN:-0}" != 1 ]; then

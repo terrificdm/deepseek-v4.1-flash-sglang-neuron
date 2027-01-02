@@ -5,10 +5,20 @@
 # Then (public subnets only) attach-trn2-eip.sh, waits for the nodes, and runs check-trn2-node.sh on each node.
 #   TRN2_LT_ID / TRN2_LT_VERSION: from 02 (looked up by name when unset, latest version)
 #   TRN2_AMI_RELEASE_VERSION: the EKS AL2023 Neuron AMI release, read from SSM when unset
+# Before any change, the cluster and an existing node group of this name must be this deployment's (the tags and
+# settings 01 and this script create them with); otherwise it stops with TRN2_NODEGROUP REFUSED. --check runs only
+# that guard (TRN2_NODEGROUP CHECK OK).
 # Ends with TRN2_NODEGROUP OK <ready>/<desired>.
 source "$(dirname "$0")/lib.sh"
-export TRN2_DESIRED=${1:?desired node count (1 or 2)}
-[ "$TRN2_DESIRED" -le "$TRN2_NODES" ] || die "desired $TRN2_DESIRED > TRN2_NODES $TRN2_NODES"
+if [ "${1:-}" = --check ]; then CHECK_ONLY=true
+else
+  CHECK_ONLY=false
+  export TRN2_DESIRED=${1:?usage: 03-create-trn2-nodegroup.sh <desired node count, 0 to TRN2_NODES> | --check}
+  [ "$TRN2_DESIRED" -le "$TRN2_NODES" ] || die "desired $TRN2_DESIRED > TRN2_NODES $TRN2_NODES"
+fi
+cluster_guard TRN2_NODEGROUP || die "cluster $CLUSTER_NAME does not exist: run 01-create-cluster.sh first"
+nodegroup_guard TRN2_NODEGROUP "$TRN2_NODEGROUP" trn2 || log "guard: node group $TRN2_NODEGROUP does not exist yet"
+if $CHECK_ONLY; then echo "TRN2_NODEGROUP CHECK OK"; exit 0; fi
 TMP=$(mktemp -d); trap 'rm -rf "$TMP"' EXIT
 export TRN2_NODE_ROLE_ARN=$(role_arn "$TRN2_NODE_ROLE")
 if [ -z "${TRN2_LT_ID:-}" ]; then

@@ -15,9 +15,34 @@
 #                              is given a toleration for the trn2 node group's taint aws.amazon.com/neuron:NoSchedule;
 #                              without it no EFA device is published on the trn2 nodes.
 # None of these has a controller Deployment except the load balancer controller. Idempotent (helm upgrade --install).
+# Before any change, an existing Pod Identity association for either service account must be the one this script
+# creates (the expected role, no target role, tag project=dsv41-eks); otherwise it stops with INSTALL_CONTROLLERS
+# REFUSED. --check runs only that guard (INSTALL_CONTROLLERS CHECK OK).
 # Ends with INSTALL_CONTROLLERS OK.
 source "$(dirname "$0")/lib.sh"
+case "${1:-}" in --check) CHECK_ONLY=true ;; "") CHECK_ONLY=false ;; *) die "usage: 04-install-controllers.sh [--check]" ;; esac
 bad=0
+refused=0
+assoc_guard() {  # namespace serviceaccount role
+  local ids id j have
+  ids=$($AWS eks list-pod-identity-associations --cluster-name "$CLUSTER_NAME" --namespace "$1" --service-account "$2" \
+    --query 'associations[].associationId' --output text)
+  if [ -z "$ids" ] || [ "$ids" = None ]; then log "guard: no Pod Identity association $1/$2 yet (created below)"; return; fi
+  for id in $ids; do
+    j=$($AWS eks describe-pod-identity-association --cluster-name "$CLUSTER_NAME" --association-id "$id" --output json)
+    have=$(jq -r '.association | "role \(.roleArn | split("/") | last), target role \(.targetRoleArn // "none"), tag project=\(.tags.project // "none")"' <<<"$j")
+    if [ "$have" = "role $3, target role none, tag project=dsv41-eks" ] && [ "$(jq -r .association.roleArn <<<"$j")" = "$(role_arn "$3")" ]; then
+      log "guard: Pod Identity association $1/$2 -> $3, owned"
+    else
+      echo "  REFUSED: Pod Identity association $1/$2 ($id) has $have; expected role $3, target role none, tag project=dsv41-eks (delete it or use another CLUSTER_NAME)"
+      refused=$((refused+1))
+    fi
+  done
+}
+assoc_guard kube-system aws-load-balancer-controller "$LBC_ROLE"
+assoc_guard "$NAMESPACE" "$PD_SERVICE_ACCOUNT" "$MODEL_READER_ROLE"
+[ $refused = 0 ] || die "INSTALL_CONTROLLERS REFUSED ($refused): nothing was changed"
+if $CHECK_ONLY; then echo "INSTALL_CONTROLLERS CHECK OK"; exit 0; fi
 chk() { if [ "$2" = "$3" ]; then printf '  %-40s %s\n' "$1" "$2"; else printf '  %-40s %s   <-- expected %s\n' "$1" "$2" "$3"; bad=$((bad+1)); fi; }
 assoc() {  # namespace serviceaccount role
   local n

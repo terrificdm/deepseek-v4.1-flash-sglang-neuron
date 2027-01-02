@@ -2,7 +2,8 @@
 # 01-create-cluster.sh (control host): the EKS control plane, the four managed add-ons and the CPU managed node group
 # from cluster/cluster.yaml.tpl, then checks: cluster ACTIVE, endpoint access, access entry, add-ons ACTIVE, CPU nodes
 # Ready in PD_AZ, CoreDNS one replica per CPU node. Needs iam/create-iam.sh first (node and VPC CNI roles).
-# Re-running after a successful create only re-runs the checks. Ends with CREATE_CLUSTER OK.
+# Re-running after a successful create only re-runs the checks. A same-named cluster or CPU node group that these
+# scripts did not create stops it first (CREATE_CLUSTER REFUSED). Ends with CREATE_CLUSTER OK.
 source "$(dirname "$0")/lib.sh"
 # add-on versions: the EKS defaults for Kubernetes 1.37 on 2027-01-01 (aws eks describe-addon-versions)
 export ADDON_VPC_CNI_VERSION=${ADDON_VPC_CNI_VERSION:-v1.23.4-eksbuild.3}
@@ -21,6 +22,9 @@ else export SUBNET_KIND=private PRIVATE_NETWORKING=true; fi
 MYIP=$(curl -fsS https://checkip.amazonaws.com) || die "cannot read this host's public IP (https://checkip.amazonaws.com)"
 [ "$MYIP/32" = "$ADMIN_CIDR" ] || die "this host's public IP is $MYIP, ADMIN_CIDR is $ADMIN_CIDR: set ADMIN_CIDR=$MYIP/32"
 log "ADMIN_CIDR $ADMIN_CIDR = this host's public IP"
+# a cluster or CPU node group of these names that this deployment did not create (cluster.yaml.tpl's tags and settings,
+# lib.sh cluster_guard/nodegroup_guard) stops the run with CREATE_CLUSTER REFUSED before anything is changed
+if cluster_guard CREATE_CLUSTER; then nodegroup_guard CREATE_CLUSTER "$CPU_NODEGROUP" cpu || true; fi
 
 OUT=${OUT_DIR:-$(mktemp -d)}
 render "$EKS_DIR/cluster/cluster.yaml.tpl" > "$OUT/cluster.yaml"

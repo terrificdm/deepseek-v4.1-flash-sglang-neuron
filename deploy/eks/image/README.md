@@ -50,7 +50,8 @@ bash deploy/eks/image/build_push.sh all        # build, check, repo, push, scan
 - `build` takes about 10 minutes, and the push of about 6.3 GB compressed takes a few more. The unpacked image is
   about 21 GB.
 - The ECR repository is private, with immutable tags, scan on push (basic scanning) and KMS encryption. Each build
-  therefore needs a new `IMAGE_TAG`.
+  therefore needs a new `IMAGE_TAG`. `repo` and `push` stop (`REPO REFUSED`) on an existing repository without these
+  settings, in another account, or with a policy that allows everyone or another account.
 - The steps can run on different hosts with the same `IMAGE_TAG`. For example, run `repo` and `scan` where the AWS CLI
   has ECR rights. On the docker host, run `build`, `check`, then `push` with `SKIP_LOGIN=1` after
   `aws ecr get-login-password ... | docker login --username AWS --password-stdin <registry>`, and run
