@@ -1,15 +1,19 @@
 #!/usr/bin/env python3
 """aws_security_checks.py (run by aws_security_checks.sh): the AWS and cluster configuration checks before publishing
 (deploy/eks validation, item 7.b-7.g). Read-only: IAM, Access Analyzer validate-policy, ECR, S3, EKS, EC2, kubectl.
-Writes <out>/aws_security_checks.json and <out>/raw/*; ends with AWS_SECURITY_OK or AWS_SECURITY_FAILED <checks>.
+Writes <out>/aws_security_checks.json and <out>/raw/* (raw/calls.jsonl: every call and retry); ends with AWS_SECURITY_OK,
+AWS_SECURITY_FAILED <checks>, or AWS_SECURITY_ERROR <reason> when a query gives no stable result.
 """
 import argparse
 import datetime
 import json
 import os
 import re
+import hashlib
 import subprocess
 import sys
+import time
+import urllib.error
 import urllib.parse
 import urllib.request
 
@@ -23,27 +27,101 @@ BANNED_MANAGED = re.compile(r"^(AdministratorAccess|PowerUserAccess|IAMFullAcces
 NODE_OK = {"AmazonEKSWorkerNodePolicy", "AmazonEC2ContainerRegistryPullOnly", "AmazonEC2ContainerRegistryReadOnly",
            "AmazonSSMManagedInstanceCore", "AmazonEKS_CNI_Policy"}
 CLUSTER_OK = {"AmazonEKSClusterPolicy", "AmazonEKSVPCResourceController"}
-PRIV_OK = re.compile(r"^(neuron|aws-dranet|dranet|aws-node|kube-proxy|eks-pod-identity-agent)")
+# the only privileged containers allowed (ACCEPTANCE 7.f): namespace, owner kind, owner name, container, image
+# (repository and tag; {v} = the installed add-on version, {region} = the Region), the add-on or Helm release that
+# owns them, and the owner labels that tie the DaemonSet to it ({core} = the version without "v" and "-eksbuild.N").
+# A name alone never allows a container.
+EKS_REGISTRY = r"[0-9]{12}\.dkr\.ecr\.{region}\.amazonaws\.com"
+PRIVILEGED_ALLOWED = [
+    ("kube-system", "DaemonSet", "aws-node", "aws-vpc-cni-init", EKS_REGISTRY + r"/amazon-k8s-cni-init:{v}",
+     ("addon", "vpc-cni"), {"helm.sh/chart": "aws-vpc-cni-{core}"}),
+    ("kube-system", "DaemonSet", "aws-node", "aws-eks-nodeagent",
+     EKS_REGISTRY + r"/amazon/aws-network-policy-agent:v[0-9.]+-eksbuild\.[0-9]+", ("addon", "vpc-cni"),
+     {"helm.sh/chart": "aws-vpc-cni-{core}"}),
+    ("kube-system", "DaemonSet", "kube-proxy", "kube-proxy", EKS_REGISTRY + r"/eks/kube-proxy:{v}",
+     ("addon", "kube-proxy"), {"eks.amazonaws.com/component": "kube-proxy"}),
+    ("kube-system", "DaemonSet", "eks-pod-identity-agent", "eks-pod-identity-agent-init",
+     EKS_REGISTRY + r"/eks/eks-pod-identity-agent:v[0-9.]+", ("addon", "eks-pod-identity-agent"),
+     {"helm.sh/chart": "eks-pod-identity-agent-{core}"}),
+    ("neuron-healthcheck-system", "DaemonSet", "node-problem-detector", "node-problem-detector", None,
+     ("helm", "neuron-helm-chart"), {"helm.sh/chart": "neuron-helm-chart-{v}"}),
+]
+LBC_IMAGE = "public.ecr.aws/eks/aws-load-balancer-controller:v{v}"
 LBC_UPSTREAM = ("https://raw.githubusercontent.com/kubernetes-sigs/aws-load-balancer-controller/v{v}/docs/install/"
                 "iam_policy.json")
 
 
-def aws(name, *args, ok_errors=()):
-    p = subprocess.run([AWS, *args, "--output", "json"], capture_output=True, text=True)
-    if p.returncode != 0:
+# read-only calls: only these transient errors are retried (bounded exponential backoff); a call that returns a
+# configuration is never retried. Every attempt is logged to raw/calls.jsonl. Still failing: AWS_SECURITY_ERROR.
+TRANSIENT = ("Throttling", "ThrottlingException", "RequestLimitExceeded", "TooManyRequests", "SlowDown",
+             "ServiceUnavailable", "InternalError", "InternalFailure", "RequestTimeout", "Read timeout",
+             "Connect timeout", "Could not connect", "Connection reset", "connection refused", "i/o timeout",
+             "TLS handshake timeout", "the server is currently unable", "EndpointConnectionError")
+ATTEMPTS, BACKOFF = 5, 2.0
+
+
+class ToolError(Exception):
+    """A read-only query gave no stable result: the check cannot be evaluated (not a configuration FAIL)."""
+
+
+def call(label, argv, ok_errors=()):
+    """Run argv; return stdout, or None for an expected error (ok_errors). Retries transient errors only."""
+    for i in range(1, ATTEMPTS + 1):
+        t0 = time.time()
+        p = subprocess.run(argv, capture_output=True, text=True)
+        err = p.stderr.strip()[:500]
+        transient = p.returncode != 0 and any(e in p.stderr for e in TRANSIENT)
+        with open(os.path.join(RAW, "calls.jsonl"), "a") as f:
+            f.write(json.dumps({"label": label, "attempt": i, "start": t0, "seconds": round(time.time() - t0, 2),
+                                "rc": p.returncode, "stderr": err, "transient": transient}) + "\n")
+        if p.returncode == 0:
+            return p.stdout
         if any(e in p.stderr for e in ok_errors):
             return None
-        raise RuntimeError(f"aws {' '.join(args)}: {p.stderr.strip()[:500]}")
+        if not transient:
+            raise ToolError(f"{label}: {err}")
+        if i < ATTEMPTS:
+            time.sleep(BACKOFF * 2 ** (i - 1))
+    raise ToolError(f"{label}: transient error after {ATTEMPTS} attempts: {err}")
+
+
+def aws(name, *args, ok_errors=()):
+    out = call("aws " + " ".join(args[:2]) + " " + name, [AWS, *args, "--output", "json"], ok_errors)
+    if out is None:
+        return None
     with open(os.path.join(RAW, name + ".json"), "w") as f:
-        f.write(p.stdout)
-    return json.loads(p.stdout) if p.stdout.strip() else {}
+        f.write(out)
+    return json.loads(out) if out.strip() else {}
 
 
 def kubectl(name, *args):
-    out = subprocess.run(["kubectl", *args, "-o", "json"], capture_output=True, text=True, check=True).stdout
+    out = call("kubectl " + name, ["kubectl", *args, "-o", "json"])
     with open(os.path.join(RAW, name + ".json"), "w") as f:
         f.write(out)
     return json.loads(out)
+
+
+def helm(name, *args):
+    out = call("helm " + name, ["helm", *args])
+    with open(os.path.join(RAW, name + ".txt"), "w") as f:
+        f.write(out)
+    return out
+
+
+def fetch(url):
+    """Bytes of url, with the same bounded retries (network errors only)."""
+    for i in range(1, ATTEMPTS + 1):
+        try:
+            return urllib.request.urlopen(url, timeout=30).read()
+        except (urllib.error.URLError, TimeoutError, ConnectionError) as e:
+            code = getattr(e, "code", None)
+            with open(os.path.join(RAW, "calls.jsonl"), "a") as f:
+                f.write(json.dumps({"label": "GET " + url, "attempt": i, "error": str(e)[:200]}) + "\n")
+            if code is not None and code < 500 and code != 429:
+                raise ToolError(f"GET {url}: {e}")
+            if i < ATTEMPTS:
+                time.sleep(BACKOFF * 2 ** (i - 1))
+    raise ToolError(f"GET {url}: no stable result after {ATTEMPTS} attempts")
 
 
 def as_list(x):
@@ -121,9 +199,23 @@ def main():
     ap.add_argument("--nodegroups", default=os.environ.get("NODEGROUPS"))
     ap.add_argument("--efa-sg-name", default=os.environ.get("TRN2_SG_NAME"))
     ap.add_argument("--allow-lb-service", action="store_true", help="the NLB fallback: allow LoadBalancer Services")
+    ap.add_argument("--region", default=os.environ.get("AWS_REGION"))
+    ap.add_argument("--addon-versions", default=os.environ.get("EXPECT_ADDON_VERSIONS"),
+                    help="the pinned add-on versions: name=version,... (scripts/01-create-cluster.sh)")
+    ap.add_argument("--neuron-chart-version", default=os.environ.get("NEURON_HELM_CHART_VERSION"))
+    ap.add_argument("--lbc-policy-sha256", help="the sha256 of the upstream policy that iam/create-iam.sh registers")
     a = ap.parse_args()
     RAW = os.path.join(a.out, "raw")
     os.makedirs(RAW, exist_ok=True)
+    try:
+        return run(a)
+    except ToolError as e:
+        write_json(os.path.join(a.out, "aws_security_checks.json"), {"verdict": "ERROR", "error": str(e)})
+        print(f"AWS_SECURITY_ERROR {e}")
+        return 2
+
+
+def run(a):
     C, rec = {}, {}
 
     # ---- 7.b IAM
@@ -138,22 +230,32 @@ def main():
     banned = [(r, n) for r, v in pol.items() for k, n, _, _ in v if k == "aws-managed" and BANNED_MANAGED.match(n)]
     node_bad = [(r, n) for r in node_roles for k, n, _, d in pol.get(r, [])
                 if (k == "aws-managed" and n not in NODE_OK)
-                or (k != "aws-managed" and any(x == "*" or x.startswith("s3:") for x in actions(d)))]
+                or any(x == "*" or x.startswith("s3:") for x in actions(d))]
     cl_bad = [n for k, n, _, _ in pol[cluster_role] if k != "aws-managed" or n not in CLUSTER_OK]
     bucket, prefix = re.match(r"s3://([^/]+)/(.*)$", a.model_s3_uri).groups()
     mr = pol.get(a.model_reader_role, [])
     mr_ok = bool(mr) and all(k != "aws-managed" and model_policy_ok(d, bucket, prefix) for k, _, _, d in mr)
     lbc_docs = [d for k, n, _, d in pol.get(a.lbc_role, []) if k != "aws-managed"]
     up_url = LBC_UPSTREAM.format(v=a.lbc_version)
-    try:
-        upstream = json.loads(urllib.request.urlopen(up_url, timeout=30).read())
-    except Exception as e:
-        upstream = None
-        rec["lbc_upstream_error"] = str(e)[:200]
-    repo_copy = json.load(open(a.lbc_policy_file)) if a.lbc_policy_file else None
-    lbc_ok = upstream is not None and len(lbc_docs) == 1 and lbc_docs[0] == upstream and (
-        repo_copy is None or repo_copy == upstream)
+    up_bytes = fetch(up_url)
+    upstream = json.loads(up_bytes)
+    repo_bytes = open(a.lbc_policy_file, "rb").read()
+    repo_copy = json.loads(repo_bytes)
+    up_sha, repo_sha = hashlib.sha256(up_bytes).hexdigest(), hashlib.sha256(repo_bytes).hexdigest()
+    # the controller that runs: its Helm release and image must be the pinned version
+    releases = json.loads(helm("helm-list", "list", "-A", "-o", "json"))
+    lbc_rel = [r for r in releases if r["name"] == "aws-load-balancer-controller" and r["namespace"] == "kube-system"]
+    lbc_dep = kubectl("lbc-deployment", "-n", "kube-system", "get", "deployment", "aws-load-balancer-controller")
+    lbc_images = [c["image"] for c in lbc_dep["spec"]["template"]["spec"]["containers"]]
+    lbc_run_ok = (len(lbc_rel) == 1 and lbc_rel[0]["chart"] == f"aws-load-balancer-controller-{a.lbc_version}"
+                  and lbc_images == [LBC_IMAGE.format(v=a.lbc_version)])
+    lbc_ok = (len(lbc_docs) == 1 and lbc_docs[0] == upstream and repo_copy == upstream
+              and up_sha == repo_sha == a.lbc_policy_sha256 and lbc_run_ok)
     rec["lbc_upstream_url"] = up_url
+    rec["lbc_policy_sha256"] = {"upstream_download": up_sha, "repository_file": repo_sha,
+                                "registered_in_create_iam": a.lbc_policy_sha256}
+    rec["lbc_running"] = {"helm_release": lbc_rel, "images": lbc_images, "pinned_version": a.lbc_version,
+                          "ok": lbc_run_ok}
     wild = [(r, n) for r, v in pol.items() if r != a.lbc_role for k, n, _, d in v if k != "aws-managed"
             for x in actions(d) if x == "*" or re.fullmatch(r"[a-z0-9-]+:\*", x)]
     findings = {}
@@ -247,26 +349,93 @@ def main():
     # ---- 7.e cluster endpoint and access entries
     vc = cl["resourcesVpcConfig"]
     entries = aws("access-entries", "eks", "list-access-entries", "--cluster-name", a.cluster)["accessEntries"]
-    node_arns = {e for e in entries if e.rsplit("/", 1)[-1] in node_roles}
-    extra = [e for e in entries if e != a.admin_principal and e not in node_arns]
+    # exactly the admin role and the two node roles (full ARNs); the admin with AmazonEKSClusterAdminPolicy, scope cluster
+    node_role_arns = {aws(f"iam-role-{r}", "iam", "get-role", "--role-name", r)["Role"]["Arn"] for r in node_roles}
+    want_entries = {a.admin_principal} | node_role_arns
+    adm = aws("access-policies-admin", "eks", "list-associated-access-policies", "--cluster-name", a.cluster,
+              "--principal-arn", a.admin_principal)["associatedAccessPolicies"]
+    adm_ok = any(p["policyArn"].endswith(":cluster-access-policy/AmazonEKSClusterAdminPolicy")
+                 and p["accessScope"]["type"] == "cluster" for p in adm)
     rec["endpoint"] = {"public": vc.get("endpointPublicAccess"), "cidrs": vc.get("publicAccessCidrs"),
                        "private": vc.get("endpointPrivateAccess")}
     rec["access_entries"] = entries
+    rec["access_entries_expected"] = sorted(want_entries)
+    rec["admin_access_policies"] = adm
     C["7.e.endpoint"] = vc.get("endpointPublicAccess") is True and vc.get("publicAccessCidrs") == [a.admin_cidr] \
         and vc.get("endpointPrivateAccess") is True
-    C["7.e.access_entries"] = a.admin_principal in entries and not extra
+    C["7.e.access_entries"] = len(node_role_arns) == 2 and set(entries) == want_entries and len(entries) == 3 \
+        and adm_ok
 
     # ---- 7.f pods and services
     pods = kubectl("pods", "get", "pods", "-A")["items"]
     rows, priv_bad, ours_bad = [], [], []
     caps_ok = set(x for x in a.pd_caps.split(",") if x)
+    addon_pins = dict(x.split("=", 1) for x in (a.addon_versions or "").split(",") if x)
+    releases = json.loads(helm("helm-list-7f", "list", "-A", "-o", "json"))
+    source_info, owners = {}, {}
+
+    def source_ok(src):
+        """(ok, version) of an add-on or Helm release: installed at the pinned version."""
+        if src in source_info:
+            return source_info[src]
+        kind, name = src
+        if kind == "addon":
+            ad = aws(f"addon-{name}", "eks", "describe-addon", "--cluster-name", a.cluster, "--addon-name", name)["addon"]
+            v = ad["addonVersion"]
+            res = (v == addon_pins.get(name) and ad["status"] == "ACTIVE", v, None)
+        else:
+            rel = [r for r in releases if r["name"] == name]
+            v = a.neuron_chart_version
+            ok = len(rel) == 1 and rel[0]["chart"] == f"{name}-{v}"
+            manifest = helm(f"helm-manifest-{name}", "get", "manifest", name, "-n", rel[0]["namespace"]) if rel else ""
+            res = (ok, v, (rel[0]["namespace"] if rel else None, manifest))
+        source_info[src] = res
+        return res
+
+    def owner_obj(ns, kind, name):
+        if (ns, kind, name) not in owners:
+            owners[(ns, kind, name)] = kubectl(f"owner-{ns}-{kind}-{name}", "-n", ns, "get", kind.lower(), name)
+        return owners[(ns, kind, name)]
+
+    def allowed(ns, kind, owner, cname, image):
+        """The allowlist entry that this privileged container matches exactly, with its checks, or a reason."""
+        for e_ns, e_kind, e_owner, e_c, e_img, src, labels in PRIVILEGED_ALLOWED:
+            if (ns, kind, owner, cname) != (e_ns, e_kind, e_owner, e_c):
+                continue
+            ok, v, extra = source_ok(src)
+            if not ok:
+                return False, f"{src[0]} {src[1]} is not at the pinned version ({v})"
+            core = re.sub(r"-eksbuild\.[0-9]+$", "", v).lstrip("v")
+            md = owner_obj(ns, kind, owner)["metadata"]
+            for k, want in labels.items():
+                if (md.get("labels") or {}).get(k) != want.replace("{core}", core).replace("{v}", v):
+                    return False, f"owner label {k}={(md.get('labels') or {}).get(k)}"
+            if src[0] == "helm":
+                rel_ns, manifest = extra
+                ann = md.get("annotations") or {}
+                if ann.get("meta.helm.sh/release-name") != src[1] or ann.get("meta.helm.sh/release-namespace") != rel_ns:
+                    return False, "owner not from the Helm release"
+                if not re.search(r"image:\s*\"?" + re.escape(image) + r"\"?\s*$", manifest, re.M):
+                    return False, "image not the one the Helm release renders"
+            else:
+                img_re = e_img.replace("{region}", re.escape(a.region)).replace("{v}", re.escape(v))
+                if not re.fullmatch(img_re, image):
+                    return False, f"image {image} does not match {img_re}"
+            return True, f"{src[0]} {src[1]} {v}"
+        return False, "not in the allowlist"
+
+    privileged = []
     for p in pods:
         md, sp = p["metadata"], p["spec"]
-        owner = next((o["name"] for o in md.get("ownerReferences") or []), md["name"])
+        ref = next(iter(md.get("ownerReferences") or []), None)
+        owner_kind, owner = (ref["kind"], ref["name"]) if ref else ("Pod", md["name"])
+        ids = {s["name"]: s.get("imageID") for s in (p["status"].get("initContainerStatuses") or [])
+               + (p["status"].get("containerStatuses") or [])}
         for kind in ("initContainers", "containers", "ephemeralContainers"):
             for c in sp.get(kind) or []:
                 sc = c.get("securityContext") or {}
-                row = {"pod": f"{md['namespace']}/{md['name']}", "owner": owner, "container": c["name"],
+                row = {"pod": f"{md['namespace']}/{md['name']}", "owner": f"{owner_kind}/{owner}", "container": c["name"],
+                       "image": c["image"], "imageID": ids.get(c["name"]),
                        "privileged": bool(sc.get("privileged")), "allowPrivilegeEscalation": sc.get("allowPrivilegeEscalation"),
                        "add": (sc.get("capabilities") or {}).get("add") or [],
                        "drop": (sc.get("capabilities") or {}).get("drop") or [],
@@ -275,15 +444,21 @@ def main():
                 rows.append(row)
                 ours = md["namespace"] == a.namespace
                 if md["name"].startswith("node-debugger-"):
-                    priv_bad.append(row["pod"])
-                elif row["privileged"] and (ours or not PRIV_OK.match(owner)):
-                    priv_bad.append(row["pod"])
+                    priv_bad.append(row["pod"] + ": debug pod")
+                elif row["privileged"]:
+                    ok, why = (False, "our namespace") if ours else allowed(md["namespace"], owner_kind, owner,
+                                                                            c["name"], c["image"])
+                    privileged.append({**row, "allowed": ok, "why": why})
+                    if not ok:
+                        priv_bad.append(f"{row['pod']}/{c['name']}: {why}")
                 if ours and re.search(r"balancer", md["name"]):
                     if row["add"] or "ALL" not in row["drop"] or row["allowPrivilegeEscalation"] is not False:
                         ours_bad.append(row["pod"] + "/" + c["name"])
                 elif ours and re.search(r"prefill|decode", md["name"]):
                     if not set(row["add"]) <= caps_ok:
                         ours_bad.append(row["pod"] + "/" + c["name"])
+    rec["privileged_containers"] = privileged
+    rec["privileged_sources"] = {f"{k[0]}/{k[1]}": {"ok": v[0], "version": v[1]} for k, v in source_info.items()}
     svcs = kubectl("services", "get", "services", "-A")["items"]
     exposed = [f"{s['metadata']['namespace']}/{s['metadata']['name']}" for s in svcs
                if s["spec"].get("type") == "NodePort" or (s["spec"].get("type") == "LoadBalancer" and not a.allow_lb_service)]
