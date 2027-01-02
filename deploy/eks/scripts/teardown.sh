@@ -48,10 +48,19 @@ if $CLUSTER_UP; then
 fi
 
 # 2. trn2 node group, launch template, EFA security group
-if $AWS eks describe-nodegroup --cluster-name "$CLUSTER_NAME" --nodegroup-name "$TRN2_NODEGROUP" > /dev/null 2>&1; then
+if NGS=$($AWS eks describe-nodegroup --cluster-name "$CLUSTER_NAME" --nodegroup-name "$TRN2_NODEGROUP" --query nodegroup.status --output text 2> /dev/null); then
   log "2. node group $TRN2_NODEGROUP (its trn2 instances terminate)"
-  run $AWS eks delete-nodegroup --cluster-name "$CLUSTER_NAME" --nodegroup-name "$TRN2_NODEGROUP" --query nodegroup.status --output text
-  run $AWS eks wait nodegroup-deleted --cluster-name "$CLUSTER_NAME" --nodegroup-name "$TRN2_NODEGROUP"
+  [ "$NGS" = DELETING ] || run $AWS eks delete-nodegroup --cluster-name "$CLUSTER_NAME" --nodegroup-name "$TRN2_NODEGROUP" --query nodegroup.status --output text
+  # trn2 instances can take longer to terminate than the CLI waiter allows (20 minutes): wait up to 60 minutes
+  if $PLAN; then echo "  would wait until the node group is gone (up to 60 min)"
+  else
+    end=$(( $(date +%s) + 3600 ))
+    while $AWS eks describe-nodegroup --cluster-name "$CLUSTER_NAME" --nodegroup-name "$TRN2_NODEGROUP" > /dev/null 2>&1; do
+      [ "$(date +%s)" -lt "$end" ] || die "node group $TRN2_NODEGROUP still exists after 60 min"
+      sleep 30
+    done
+    log "node group $TRN2_NODEGROUP deleted"
+  fi
 fi
 LT=$($AWS ec2 describe-launch-templates --filters Name=launch-template-name,Values="$TRN2_LT_NAME" --query 'LaunchTemplates[0].LaunchTemplateId' --output text 2>/dev/null || true)
 if [ -n "$LT" ] && [ "$LT" != None ]; then log "2. launch template $TRN2_LT_NAME"; run $AWS ec2 delete-launch-template --launch-template-id "$LT" --query LaunchTemplate.LaunchTemplateName --output text; fi
