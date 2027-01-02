@@ -183,7 +183,8 @@ stopped its log follower; it was run again.
   ([scripts/attach-trn2-eip.sh](scripts/attach-trn2-eip.sh), a *validation-only* step). The CPU nodes got public
   addresses from the subnet. Do not copy this to production.
 - IAM permissions to create IAM roles and policies, an EKS cluster and node groups, a launch template, a security
-  group and an ECR repository, and to write to the model bucket.
+  group and an ECR repository, to write to the model bucket, and, for a new bucket, to create and configure it
+  (Step 7).
 - Service quotas for 2 On-Demand m7i.xlarge instances and one ALB (the Capacity Block covers the trn2 instances).
 
 **Control host** (where you run the commands; Linux x86_64)

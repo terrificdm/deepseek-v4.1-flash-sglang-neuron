@@ -22,7 +22,7 @@ CI test token in `transformers` (item 7 in [What was validated](../README.md#wha
 | Plugin | qingzwang/sglang-neuron `6b157ec` plus `patches/layer1` (branch `tutorial/layer1`, tree `6b4bf48c`) |
 | SGLang | `43881a7` |
 | Serving venv | the plugin's `setup_sglang_main_env.sh` over the DLC's python, then torch 2.14.0+cu130, triton 3.8.0, py-spy 0.4.4 |
-| Also | nki-library `7c9c5314` + the plugin's patch, the NIXL overlay (NIXL 1.5.0 + the plugin's patches, LIBFABRIC, no etcd), deepseek-recipe 0.2.0, openai 2.8.0 in `openai_pkg` (layer 1) |
+| Also | nki-library `7c9c5314` + the plugin's patch, the NIXL overlay (NIXL `075b2397` + the plugin's 9 patches, LIBFABRIC, no etcd), deepseek-recipe 0.2.0, openai 2.8.0 in `openai_pkg` (layer 1) |
 | Record | `/opt/dsv41-image/versions.txt` (versions, commits, the venv's `pip freeze`) and `/opt/dsv41-image/setup_image.log` |
 
 Neuron 2.34.1 DLCs exist. The image stays on 2.34.0, the SDK this deployment was validated with.

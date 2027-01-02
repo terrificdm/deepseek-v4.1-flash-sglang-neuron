@@ -161,7 +161,7 @@ trn2.48xlarge，2 台 m7i.xlarge CPU 节点，chart 版本见[前提条件](#前
   实例，EC2 不给它分配公网 IPv4 地址，所以每台 trn2 节点的主接口都关联了一个 Elastic IP
   （[scripts/attach-trn2-eip.sh](scripts/attach-trn2-eip.sh)，*仅用于验证*的步骤）。CPU 节点从子网拿公网地址。生产环境
   不要照搬。
-- IAM 权限：创建 IAM 角色和策略、EKS 集群和节点组、启动模板、安全组和 ECR 仓库，并能写入放模型的桶。
+- IAM 权限：创建 IAM 角色和策略、EKS 集群和节点组、启动模板、安全组和 ECR 仓库，能写入放模型的桶；新建桶时还要能建桶并设置它（第 7 步）。
 - 服务配额：2 台按需 m7i.xlarge 和一个 ALB（trn2 实例由 Capacity Block 覆盖）。
 
 **控制机**（执行命令的机器，Linux x86_64）
