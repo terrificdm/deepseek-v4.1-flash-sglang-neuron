@@ -427,6 +427,7 @@ kubectl debug node/<trn2 节点> --profile=sysadmin --image=$IMAGE_URI -- sleep 
 P=$(kubectl get pods -o name | grep node-debugger)                # 调试 pod，在 default 命名空间
 git archive HEAD | kubectl exec -i $P -- bash -c 'mkdir -p /root/repo && tar -x -C /root/repo'
 kubectl exec -it $P -- bash                                       # 镜像里的 root；然后 cd /root/repo
+apt-get update && apt-get install -y python3-venv                 # 下载工具的 venv 需要 ensurepip
 export MODEL_DIR=/host/mnt/k8s-disks/0/model-upload/DeepSeek-V4.1-Flash-1214
 # 节点角色不能写 S3：在这个 shell 里导出你自己的短期凭证
 # （例如控制机上 `aws configure export-credentials --format env` 的输出）

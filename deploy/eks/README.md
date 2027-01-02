@@ -464,6 +464,7 @@ kubectl debug node/<trn2 node> --profile=sysadmin --image=$IMAGE_URI -- sleep 72
 P=$(kubectl get pods -o name | grep node-debugger)                # the debug pod, namespace default
 git archive HEAD | kubectl exec -i $P -- bash -c 'mkdir -p /root/repo && tar -x -C /root/repo'
 kubectl exec -it $P -- bash                                       # root in the image; then cd /root/repo
+apt-get update && apt-get install -y python3-venv                 # the download tool's venv needs ensurepip
 export MODEL_DIR=/host/mnt/k8s-disks/0/model-upload/DeepSeek-V4.1-Flash-1214
 # the node role cannot write to S3: export short-lived credentials of your own in this shell
 # (for example the output of `aws configure export-credentials --format env` on the control host)
