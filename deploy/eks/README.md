@@ -411,7 +411,15 @@ bash deploy/eks/image/build_push.sh all     # BUILD_OK ..., IMAGE_CHECK_OK, PUSH
 - ECR repository: private, immutable tags, scan on push, KMS encryption; each build gets a new tag.
 
 Set `IMAGE_URI` in your `EKS_ENV` file to the `<repository URI>@sha256:<digest>` that `PUSH_OK` prints. `check`
-runs on a trn2 host; if you build elsewhere, run the steps separately (see [image/README.md](image/README.md)).
+runs on a trn2 host with docker. On a build host without a Neuron device, `all` stops at `check`; run the other steps
+one by one with the same `IMAGE_TAG` (see [image/README.md](image/README.md)):
+
+```bash
+for s in build repo push scan; do bash deploy/eks/image/build_push.sh $s || break; done   # BUILD_OK, REPO_OK, PUSH_OK, SCAN_OK
+```
+
+Without a trn2 host that has docker, `check` is skipped: the PD pods of Step 8 are then the first to import
+`torch_neuronx` with a device, and they fail at start if the image is broken.
 
 **Smoke test on bare metal** (optional, before the cluster uses the image): [image/smoke_baremetal.sh](image/smoke_baremetal.sh)
 runs the image as a real PD pair on two plain trn2 hosts: host networking, the 16 Neuron and 16 EFA devices passed
@@ -445,7 +453,23 @@ sha256 after a download back)
 
 The pods copy the model from `MODEL_S3_URI` to the node's NVMe and check every file against `SHA256SUMS` at that
 prefix. Put it there once, from a Linux machine with about 520 GB free under `/mnt/nvme` (for example a trn2 node of
-the main tutorial), as root:
+the main tutorial), as root, with credentials that can write to the bucket. The disk and the network set the time:
+about 510 GB are written once and read three times (check, checksum list, upload).
+
+On a trn2 node of an EKS cluster built with this guide, use a debug container of the serving image (the node's own
+Python is too old for the pinned download tool) and put the download on the node's RAID0:
+
+```bash
+kubectl debug node/<trn2 node> --profile=sysadmin --image=$IMAGE_URI -- sleep 7200
+P=$(kubectl get pods -o name | grep node-debugger)                # the debug pod, namespace default
+git archive HEAD | kubectl exec -i $P -- bash -c 'mkdir -p /root/repo && tar -x -C /root/repo'
+kubectl exec -it $P -- bash                                       # root in the image; then cd /root/repo
+export MODEL_DIR=/host/mnt/k8s-disks/0/model-upload/DeepSeek-V4.1-Flash-1214
+# the node role cannot write to S3: export short-lived credentials of your own in this shell
+# (for example the output of `aws configure export-credentials --format env` on the control host)
+```
+
+Then run, in either case:
 
 ```bash
 # bucket (skip if you have one): private, encrypted, TLS only
@@ -456,12 +480,15 @@ aws s3api put-public-access-block --bucket <bucket> --public-access-block-config
 
 # download at the pinned revision and check (main tutorial, Step 2), then the checksum list and the upload
 bash scripts/download_model.sh --sha256                       # MODEL_OK
-cd /mnt/nvme/dsv41/models/DeepSeek-V4.1-Flash-1214
+cd ${MODEL_DIR:-/mnt/nvme/dsv41/models/DeepSeek-V4.1-Flash-1214}
 find . -type f ! -path './.cache/*' ! -path '*/__pycache__/*' -printf '%P\n' | sort | xargs -d '\n' sha256sum > /tmp/SHA256SUMS
 wc -l /tmp/SHA256SUMS                                          # 85
 aws s3 sync . $MODEL_S3_URI --exclude '.cache/*' --exclude '*__pycache__*'
 aws s3 cp /tmp/SHA256SUMS ${MODEL_S3_URI}SHA256SUMS
 ```
+
+On the EKS node, remove the download and the debug pod afterwards: `rm -rf /host/mnt/k8s-disks/0/model-upload` in the
+debug pod, then `kubectl delete $P`.
 
 - 85 files, 510,311,320,090 bytes, revision `1589ebaa` ([config/model.lock.json](../../config/model.lock.json)).
   The Hugging Face download cache (`.cache/`) and `__pycache__` are tool files, not model content.

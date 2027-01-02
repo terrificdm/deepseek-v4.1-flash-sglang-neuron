@@ -378,8 +378,15 @@ bash deploy/eks/image/build_push.sh all     # BUILD_OK ...、IMAGE_CHECK_OK、PU
 - 不含模型权重、节点本地数据和任何凭证；
 - ECR 仓库：私有、tag 不可变、推送时扫描、KMS 加密；每次构建用新 tag。
 
-把 `PUSH_OK` 打印的 `<仓库 URI>@sha256:<digest>` 写进 `EKS_ENV` 文件的 `IMAGE_URI`。`check` 要在 trn2 主机上运行；在别处
-构建时，把几步分开运行（见 [image/README.md](image/README.md)）。
+把 `PUSH_OK` 打印的 `<仓库 URI>@sha256:<digest>` 写进 `EKS_ENV` 文件的 `IMAGE_URI`。`check` 要在装有 docker 的 trn2 主机上
+运行。构建机没有 Neuron 设备时，`all` 会停在 `check`；用同一个 `IMAGE_TAG` 逐步运行其余几步（见 [image/README.md](image/README.md)）：
+
+```bash
+for s in build repo push scan; do bash deploy/eks/image/build_push.sh $s || break; done   # BUILD_OK、REPO_OK、PUSH_OK、SCAN_OK
+```
+
+没有装 docker 的 trn2 主机时就跳过 `check`：第 8 步的 PD pod 是第一个在有设备的环境里导入 `torch_neuronx` 的，镜像有问题
+时它们在启动时就会失败。
 
 **裸机冒烟测试**（可选，在集群用镜像之前）：[image/smoke_baremetal.sh](image/smoke_baremetal.sh) 在两台普通 trn2 主机上把
 镜像作为真实的 PD 对运行：主机网络，传入 16 个 Neuron 和 16 个 EFA 设备，只加 `IPC_LOCK`，NIXL 走 LIBFABRIC，用插件的
@@ -409,7 +416,23 @@ bash $S serve prefill <PF IP> <DEC IP>          bash $S serve decode <PF IP> <DE
 已有的副本上传的（85 个文件，下载回来后逐个按 sha256 核对过）
 
 pod 把模型从 `MODEL_S3_URI` 复制到节点的 NVMe，并按该前缀下的 `SHA256SUMS` 逐个文件核对。先把模型放上去（只需一次），
-在一台 `/mnt/nvme` 下有约 520 GB 空闲的 Linux 机器上（例如主教程的 trn2 节点），以 root 执行：
+在一台 `/mnt/nvme` 下有约 520 GB 空闲的 Linux 机器上（例如主教程的 trn2 节点），以 root 执行，并使用有该桶写权限的凭证。
+耗时取决于磁盘和网络：约 510 GB 写一次、读三次（核对、生成校验清单、上传）。
+
+在按本手册建的 EKS 集群的 trn2 节点上，改用服务镜像的调试容器（节点自带的 Python 太旧，装不了锁定版本的下载工具），
+把下载放在节点的 RAID0 上：
+
+```bash
+kubectl debug node/<trn2 节点> --profile=sysadmin --image=$IMAGE_URI -- sleep 7200
+P=$(kubectl get pods -o name | grep node-debugger)                # 调试 pod，在 default 命名空间
+git archive HEAD | kubectl exec -i $P -- bash -c 'mkdir -p /root/repo && tar -x -C /root/repo'
+kubectl exec -it $P -- bash                                       # 镜像里的 root；然后 cd /root/repo
+export MODEL_DIR=/host/mnt/k8s-disks/0/model-upload/DeepSeek-V4.1-Flash-1214
+# 节点角色不能写 S3：在这个 shell 里导出你自己的短期凭证
+# （例如控制机上 `aws configure export-credentials --format env` 的输出）
+```
+
+然后两种情况都执行：
 
 ```bash
 # 桶（已有就跳过）：私有、加密、只允许 TLS
@@ -420,12 +443,14 @@ aws s3api put-public-access-block --bucket <bucket> --public-access-block-config
 
 # 按锁定的 revision 下载并核对（主教程第 2 步），然后生成校验清单并上传
 bash scripts/download_model.sh --sha256                       # MODEL_OK
-cd /mnt/nvme/dsv41/models/DeepSeek-V4.1-Flash-1214
+cd ${MODEL_DIR:-/mnt/nvme/dsv41/models/DeepSeek-V4.1-Flash-1214}
 find . -type f ! -path './.cache/*' ! -path '*/__pycache__/*' -printf '%P\n' | sort | xargs -d '\n' sha256sum > /tmp/SHA256SUMS
 wc -l /tmp/SHA256SUMS                                          # 85
 aws s3 sync . $MODEL_S3_URI --exclude '.cache/*' --exclude '*__pycache__*'
 aws s3 cp /tmp/SHA256SUMS ${MODEL_S3_URI}SHA256SUMS
 ```
+
+在 EKS 节点上做完后删掉下载和调试 pod：在调试 pod 里 `rm -rf /host/mnt/k8s-disks/0/model-upload`，再 `kubectl delete $P`。
 
 - 85 个文件，510,311,320,090 字节，revision `1589ebaa`（[config/model.lock.json](../../config/model.lock.json)）。Hugging Face
   的下载缓存（`.cache/`）和 `__pycache__` 是工具文件，不是模型内容。
