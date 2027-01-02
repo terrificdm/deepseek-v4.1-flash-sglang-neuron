@@ -17,9 +17,9 @@ Application Load Balancer（ALB）发请求。服务代码是主教程的第 1 �
 > - **已实测验证**：我们用本目录的文件跑过这一步并检查了结果（[验证情况](#验证情况)）。
 > - **仅文档**：按 AWS 和 Neuron 文档写成，我们没有运行。
 >
-> 2027-01-01 至 01-02 用 EKS 1.37 和 Capacity Block 上的 2 台 trn2.48xlarge 验证：第 1～3 项通过；第 4 项在滚动重启的
-> 一个子项上判 FAIL；第 6 项判 FAIL，因为线上状态不全是按本手册操作得到的；我们没有端到端验证过从零开始的完整流程
-> （[验证情况](#验证情况)）。
+> 2027-01-01 至 01-02 用 EKS 1.37 和 Capacity Block 上的 2 台 trn2.48xlarge 验证，包括一次按本手册命令的从零重建。
+> 第 1～3 项通过；第 4 项在第一轮滚动重启的一个子项上判 FAIL；第 6 项判 FAIL，因为测试账号自己的自动化改动了节点；
+> 第 7 项判 FAIL，原因是 EKS 自己创建的一个 access entry 和镜像里的第三方文件（[验证情况](#验证情况)）。
 
 ## 目录
 
@@ -87,42 +87,74 @@ Application Load Balancer（ALB）发请求。服务代码是主教程的第 1 �
 
 ## 验证情况
 
-我们在 2027-01-01 至 01-02 于 us-east-2 按本手册跑过一轮：EKS 1.37，AL2023 Neuron AMI release 1.37.4-20261225，
-Capacity Block 上 2 台 trn2.48xlarge，2 台 m7i.xlarge CPU 节点，chart 版本见[前提条件](#前提条件)，VPC 只有公有子网
-（[前提条件](#前提条件)里的验证做法），`VISION=on`。验收标准在第一次测量前写定，之后没有为了把 FAIL 变成 PASS 改过。
+我们在 us-east-2 按本手册验证：EKS 1.37，AL2023 Neuron AMI release 1.37.4-20261225，Capacity Block 上 2 台
+trn2.48xlarge，2 台 m7i.xlarge CPU 节点，chart 版本见[前提条件](#前提条件)，VPC 只有公有子网（[前提条件](#前提条件)里的
+验证做法），`VISION=on`。验收标准在第一次测量前写定，之后没有为了把 FAIL 变成 PASS 改过。
+
+一共两轮：
+
+- **第一轮**（2027-01-01 至 01-02）：一边写手册一边建集群，线上做过多处修正。
+- **从零重跑**（2027-01-02）：先用 `teardown.sh --yes` 删掉手册创建的全部资源（保留 ECR 仓库、S3 里的模型和 Elastic
+  IP），再在新节点上按本手册的命令从第 1 步跑到第 10 步，包括构建并推送镜像（新 tag）、下载并上传模型。编译缓存和
+  派生缓存都没有恢复。下面各步的时间都是这一轮的。第 1、3、6 项按这一轮判定；第 2、5 项没有重跑。
 
 | 项目 | 结果 | 数字 |
 |---|---|---|
-| 1. 集群和节点：Capacity Block 上的托管节点组里 2 台 trn2 节点 Ready；每台由 DRA 发布 16 个 Neuron 和 16 个 EFA 设备；NVMe RAID0 已挂载；PD 所在 AZ 有 2 台 CPU 节点 Ready；CoreDNS 分布在两台 CPU 节点上 | **PASS** | 每台 trn2 节点：DRA 发布 16 个 Neuron 和 16 个 EFA 设备，与主机上的设备数相同；4 块 NVMe 组成 RAID0；没有 device plugin；每台 CPU 节点一个 CoreDNS 副本 |
-| 2. 镜像：两台普通 trn2 主机上的容器 PD 对能回答文本请求、图片请求，16 条门禁提示词的首 token 与参考一致 | **PASS** | 门禁 16/16；文本和图片请求正常；容器不是特权容器，除 `IPC_LOCK` 外去掉了所有 capability |
-| 3. 经 ALB：主 README 的每个请求示例，16 条门禁提示词的首 token 与参考一致 | **PASS** | 门禁 16/16（pod Ready 后的第一批客户端请求）；README 示例 26/26；结构化输出 JSON 10/10、工具调用 10/10；冒烟测试 14/14 |
-| 4. ALB：沉默超过 60 秒的非流式请求能完成；流式请求中途客户端断开后 decode 释放该请求；balancer 滚动重启和排空一台 CPU 节点时没有请求失败 | **FAIL**（子项 4.c） | 配置与第 9 步一致：PASS。沉默请求：253 秒没有任何字节，之后返回 30000 个 token：PASS。断开：客户端在 597 个 token 时关闭，decode 立刻释放请求：PASS。滚动重启（4.c）：FAIL，原因见下文。排空 CPU 节点（4.d）：4/4 条长流、518/518 个短请求成功：PASS |
-| 5. AgentX c16，15 分钟（只记录，不设门槛） | 已记录 | 输出 494.9 tok/s，TPOT p50 13.28 毫秒，TTFT 均值 0.867 秒、p90 1.390 秒，成功 472 个请求，0 个错误，缓存命中率 0.961。在 decode 节点上以 Job 运行，打集群内的 balancer Service，**没有经过 ALB**；服务用的是部署配置，数字不能和主教程的基准表直接比较 |
-| 6. 验证用的是本手册的文件和命令，节点是新的，没有恢复任何派生缓存 | **FAIL**（子项 6.a） | 没有恢复派生缓存和编译缓存（PASS）；但线上状态不全是按本手册操作得到的，见下文 |
-| 7. 发布前的安全检查（仓库内容、IAM、ECR、S3、endpoint、pod 权限、镜像） | 发布前检查 | `validate/security_scan.sh`、`aws_security_checks.sh`、`image_scan.sh`；全部通过后才发布本手册 |
-| 仅文档：私有子网加 NAT、HTTPS、GPU 节点组、多套 PD 和多个 AZ、device plugin 备选、已有节点加入、清理 | 仅文档 | 没有运行（`teardown.sh --plan` 只读跑过） |
+| 1. 集群和节点：Capacity Block 上的托管节点组里 2 台 trn2 节点 Ready；每台由 DRA 发布 16 个 Neuron 和 16 个 EFA 设备；NVMe RAID0 已挂载；PD 所在 AZ 有 2 台 CPU 节点 Ready；CoreDNS 分布在两台 CPU 节点上 | **PASS**（两轮） | 每台 trn2 节点：DRA 发布 16 个 Neuron 和 16 个 EFA 设备，与主机上的设备数相同；4 块 NVMe 组成 RAID0；没有 device plugin；每台 CPU 节点一个 CoreDNS 副本 |
+| 2. 镜像：两台普通 trn2 主机上的容器 PD 对能回答文本请求、图片请求，16 条门禁提示词的首 token 与参考一致 | **PASS**（第一轮） | 门禁 16/16；文本和图片请求正常；容器不是特权容器，除 `IPC_LOCK` 外去掉了所有 capability。用的是第一轮的镜像；从零重跑用同样的脚本构建并推送了新镜像，没有重做裸机测试 |
+| 3. 经 ALB：主 README 的每个请求示例，16 条门禁提示词的首 token 与参考一致 | **PASS**（两轮） | 从零重跑：门禁 16/16，在两个 PD pod 都 Ready 后 5 秒发出，balancer 的请求 trace 证明在它之前没有模型请求；README 示例 26/26；结构化输出 JSON 10/10、工具调用 10/10；冒烟测试通过 |
+| 4. ALB：沉默超过 60 秒的非流式请求能完成；流式请求中途客户端断开后 decode 释放该请求；balancer 滚动重启和排空一台 CPU 节点时没有请求失败 | **FAIL**（第一轮的子项 4.c） | 从零重跑全部通过：配置与第 9 步一致；沉默请求 254.5 秒没有任何字节，之后返回 30000 个 token；在 597 个 token 时断开，decode 立刻释放请求；滚动重启：4/4 条长流、245/245 个短请求成功；排空 CPU 节点：4/4 条长流、588/588 个短请求成功。第一轮：除 4.c 外同样通过，见下文 |
+| 5. AgentX c16，15 分钟（只记录，不设门槛） | 已记录（第一轮） | 输出 494.9 tok/s，TPOT p50 13.28 毫秒，TTFT 均值 0.867 秒、p90 1.390 秒，成功 472 个请求，0 个错误，缓存命中率 0.961。在 decode 节点上以 Job 运行，打集群内的 balancer Service，**没有经过 ALB**，数字不能和主教程的基准表直接比较 |
+| 6. 从零开始：只用本手册的文件和命令，节点是新的，不恢复任何缓存 | **FAIL**（子项 6.a） | 没有恢复派生缓存和编译缓存，由服务自己生成（prefill weight cache 869 GB，decode weight store 1176 GB）：PASS。6.a：账号自己的自动化改动了节点，见下文 |
+| 7. 发布前的安全检查（仓库内容、IAM、ECR、S3、endpoint、pod 权限、镜像） | **FAIL**（7.e、7.h） | `validate/security_scan.sh`、`aws_security_checks.sh`、`image_scan.sh`，针对从零重跑的环境：仓库内容、IAM、ECR、S3、endpoint、pod 权限、IMDSv2 和安全组通过；三个子项不通过，见下文 |
+| 仅文档：私有子网加 NAT、HTTPS、GPU 节点组、多套 PD 和多个 AZ、device plugin 备选、已有节点加入；`build_push.sh check` | 仅文档 | 没有运行 |
 
-**第 4 项为什么是 FAIL。** 滚动重启检查写的是：至少一条长流要在旧 balancer pod 的 `deletionTimestamp` 之后结束。
-Kubernetes 把这个字段设为删除请求时刻加宽限期（这里是 900 秒），到点就强制杀掉 pod，所以经旧 pod 的流不可能在它之后
-结束。按这条原文，4.c 判 FAIL。独立复核维持 FAIL，我们没有在测量后放宽规则。4.c 的其余条件都满足：4/4 条长流、
-260/260 个短请求成功。之后按测量前写定的更严格判据又做了一次滚动重启（每条流对应到它的 balancer pod，要在该 pod
-收到停止信号、它的 ALB 目标开始 draining 之后才结束），结果通过；这次只作记录，不改变 4.c 的判定。排空节点（4.d）
-按同一更严格判据通过。在这之前按该判据做过一次排空，结果失败，原因是 kubelet 在 10 MiB 时轮转了 decode 日志，检查只读到当前文件；
-修好检查后的下一次运行通过，上表就是这次的结果。
+**第 4 项为什么是 FAIL。** 第一轮的滚动重启检查写的是：至少一条长流要在旧 balancer pod 的 `deletionTimestamp` 之后
+结束。Kubernetes 把这个字段设为删除请求时刻加宽限期（这里是 900 秒），到点就强制杀掉 pod，所以经旧 pod 的流不可能在
+它之后结束。按这条原文，4.c 判 FAIL。独立复核维持 FAIL，我们没有在测量后放宽规则。4.c 的其余条件都满足：4/4 条长流、
+260/260 个短请求成功。之后的运行用的是测量前写定的更严格判据：每条流对应到它的 balancer pod，要在该 pod 收到停止信号、
+它的 ALB 目标开始 draining 之后才结束。按这个判据，第一轮的第二次滚动重启、第一轮的排空，以及从零重跑的滚动重启和
+排空都通过。这些只作记录，不改变 4.c 的判定。
 
-**第 6 项为什么是 FAIL（逐步说明）。** 下表每一步都用了本目录的脚本，每次修脚本后都用修好的脚本重跑过。但有些线上
-状态来自别处，所以我们不声称已经端到端验证过“按本手册从零开始”。
+**第 6 项为什么是 FAIL。** 从零重跑时每一步都用的是本手册的文件和命令。但验证所用的账号有自己的自动化，在任何检查
+开始之前就改动了 4 台新节点和两个节点角色：
 
-| 步骤 | 实际怎么跑的 |
-|---|---|
-| 前提条件、第 1、4、9 步 | 用手册的脚本，照原文执行 |
-| 第 2 步 | 用 `01-create-cluster.sh`；第一次 `eksctl create cluster` 在创建控制平面时被停下，改大 CPU 节点根卷，再用修好的脚本重跑到 `CREATE_CLUSTER OK` |
-| 第 3 步 | 用 `02-trn2-launch-template.sh`（启动模板版本 1）；第 3 步 user data 里 `vm.max_map_count` 的修正之后没有重跑 |
-| 第 5 步 | 用 `03-create-trn2-nodegroup.sh`；节点来自启动模板版本 1，同样的设置是用 `apply-trn2-host-tuning.sh` 补上的；第二台节点手动重启过两次（第一版脚本的 Elastic IP 竞态之后，以及测试重启后设置是否保留） |
-| 第 6 步 | 在 trn2 主机上用 `build_push.sh build` 构建；推送用的是该主机上的 `docker push`，不是 `build_push.sh push` |
-| 第 7 步 | 模型是用我们自己的备份脚本从节点上已有的副本上传的，不是第 7 步的命令；pod 从 S3 复制模型这部分验证过 |
-| 第 8 步 | 用 `05-deploy-workloads.sh`；在 PD 服务还没有时手动做过一次 balancer 的 `kubectl rollout restart`（脚本现在先 apply Ingress） |
-| 第 10 步 | 用 `validate/` 下的脚本；运行期间账号的补丁自动化重启过一次 prefill 节点和一台 CPU 节点（见[运维](#运维)） |
+> **测试账号中观察到的账号级自动化（不是本手册创建的行为）：** node role 和实例创建后，账号合规自动化给 node role 加挂
+> `AmazonSSMManagedInstanceCore`，把实例加入账号补丁组，执行软件清单采集，并安装宿主机监控 agent。该 agent 增加宿主机
+> RPM 和 root systemd service，删除系统预装的 `audit` RPM，mask `systemd-journald-audit.socket`，并保持出站 HTTPS 连接。
+> 应用 Pod 不使用 node role（IMDSv2 required、hop limit 1）。不同账号的控制可能不同。做性能测试或严格的从零验证前，应先
+> 盘点并登记不可避免的账号基线，或者使用关闭这些自动化的账号/OU；测试中途发生的 patch、reboot、agent 变化或其他状态
+> 修改仍须披露并重测，不能算作本手册命令。
+
+判据要求线上状态不能来自手册之外。换新节点也会被同样改动，所以这一轮做不到，6.a 判 FAIL。这不改变这一轮第 1、3、4
+项的结果。（第一轮的 6.a 因别的原因 FAIL：`eksctl create cluster` 中途被停下、手动重启过 trn2 节点、同一套自动化做过一次
+补丁重启、镜像推送和模型上传不是用本手册的命令做的。）
+
+**第 7 项为什么是 FAIL。** 三个子项按原文不通过。它们都不是本部署的凭证，我们也没有在测量后放宽规则：
+
+- **access entry（7.e）**：检查要求恰好是管理员角色和两个节点角色。EKS 会在每个集群里再建一个 entry，给它的服务关联
+  角色 `AWSServiceRoleForAmazonEKS`（Kubernetes 组 `eks:managed`，供 Cluster Insights、Pod Identity 和 EKS 事件使用）。
+  只有 EKS 能扮演这个角色。我们没有删除它。
+- **镜像里没有权重（7.h）**：镜像里有一个 `*.safetensors` 文件，是 Python 包 `compressed-tensors`（SGLang 的依赖）自带的
+  1.4 MB Hadamard 矩阵表，不是模型权重。
+- **DLC 之上新增的层里没有密钥（7.h）**：密钥模式命中 87 处，全部在第三方包和 SGLang 源码里。其中 85 处是公开的测试
+  数据和名字：PyCryptodome 自测用的私钥、SGLang 一个测试里的 PEM 标记串、一个编译库里的 `hf_hub` 符号名、
+  代码里的 AWS 密钥参数名、`token:` 类型注解。另外 2 处是 `transformers` 在 `testing_utils.py` 及其 `.pyc` 里自带的
+  同一个 Hugging Face 测试令牌，上游说明它只能在其沙箱 CI 上用。我们没有核实它是否仍然有效。它只在私有镜像里，
+  不在本仓库里；以后构建镜像时应把它去掉。
+
+从零重跑中做的修正。每一项都已改进本目录，受影响的步骤用修正后的文件重跑过：
+
+| 步骤 | 问题 | 修正 |
+|---|---|---|
+| 第 5 步 | 第一次主机检查返回空时 `check-trn2-node.sh` 没有输出结果就退出，节点组步骤报 2 台中 1 台通过 | 检查会重试主机检查，并报告空结果 |
+| 第 6 步 | 构建机没有 trn2 设备，`build_push.sh all` 停在 `check`；`scan` 在 ECR 建好扫描之前就查询 | 手册改为不带 `check` 逐个运行 `build repo push scan`；`scan` 等推送时的扫描出现 |
+| 第 7 步 | debug 容器里没有 `ensurepip`，下载工具的 venv 建不起来 | 先装 `python3-venv` |
+| 清理 | trn2 实例还在终止时，CLI 的等待在 20 分钟后放弃 | 最多等 60 分钟，并能接着等已经开始的删除 |
+| 第 10 步 | API server 会断开长时间的 `kubectl logs -f`，检查可能漏掉日志行 | `trace_follow.sh` 和 `alb_checks.py` 从断开前的最后一行接着跟，并记录每次重连；门禁检查在 PD 重启后重做，trace 从 Ready 之前开始跟 |
+
+另有两处偏差，都记在运行记录里：第 7 步是在 teardown 之前、在第一轮集群的一台 trn2 节点上跑的（控制机的磁盘对 510 GB
+太慢）；一次滚动重启运行因操作命令误停了它的日志跟踪而作废，之后重跑。
 
 ## 前提条件
 
@@ -218,9 +250,9 @@ bash deploy/eks/iam/create-iam.sh            # CREATE_IAM OK
 | `<cluster>-aws-lbc` | AWS Load Balancer Controller，经 Pod Identity | 控制器发布的 v3.8.0 策略（[iam/](iam/)，按 sha256 核对） |
 | `<cluster>-model-reader` | prefill 和 decode 的 pod（`<namespace>/dsv41-pd`），经 Pod Identity | 对模型前缀的 `s3:GetObject`，以及只限该前缀的 `s3:ListBucket` |
 
-测试账号里看到的账号特有副作用：节点启动后，账号的合规自动化（一个 SSM 接入 Lambda）给节点角色加挂了
-`AmazonSSMManagedInstanceCore`。脚本本身不加这个策略。pod 用不到节点角色（IMDSv2 跳数限制为 1），所以保留未动；
-请确认你的账号是否也会这样做。
+在测试账号里，节点启动后账号自己的合规自动化给两个节点角色加挂了 `AmazonSSMManagedInstanceCore`，并改动了节点
+（[验证情况](#验证情况)）。脚本本身不加这个策略。pod 用不到节点角色（IMDSv2 跳数限制为 1），所以保留未动；请确认你的
+账号会做什么。
 
 每个 Pod Identity 信任策略只接受本账号、本集群的 EKS Pod Identity 服务，并且只接受那一个命名空间和 service account。
 集群服务角色由 eksctl 创建。
@@ -250,14 +282,12 @@ aws eks update-kubeconfig --region $AWS_REGION --name $CLUSTER_NAME   # eksctl �
 脚本会检查集群、endpoint、access entry、插件、CPU 节点和 CoreDNS 的分布。模板里关闭了控制平面日志（CloudWatch）；
 生产环境请打开（模板里写了怎么开）。
 
-实测：从第一次运行到 `CREATE_CLUSTER OK` 用了 19 分钟，其中包括被停下的第一次运行和修脚本后的重跑（这也是第 6 项
-判 FAIL 的原因之一）；没有计时过一次不中断的运行。控制平面刚建好时 CoreDNS 显示 `DEGRADED`，要等 CPU 节点加入，
+实测（从零重跑）：15 分钟到 `CREATE_CLUSTER OK`。控制平面刚建好时 CoreDNS 显示 `DEGRADED`，要等 CPU 节点加入，
 脚本会等它。
 
 ## 第 3 步：trn2 启动模板
 
-**状态：** 已实测验证（第 1 项），用的是启动模板版本 1；下面 `vm.max_map_count` 每次开机都设置的修正是之后加的
-（见本步最后）
+**状态：** 已实测验证（第 1 项；从零重跑用的就是本步带 `vm.max_map_count` 开机服务的启动模板）
 
 ```bash
 bash deploy/eks/scripts/02-trn2-launch-template.sh   # TRN2_LAUNCH_TEMPLATE OK
@@ -287,11 +317,11 @@ bash deploy/eks/scripts/02-trn2-launch-template.sh   # TRN2_LAUNCH_TEMPLATE OK
 - 这个 AMI 开机参数里已有 `intel_idle.max_cstate=1 processor.max_cstate=1`，没有可关的深度空闲状态；开机服务找不到
   要关的状态，检查确认没有可用的深度空闲状态。
 
-我们第一轮的节点来自启动模板版本 1，那时还没有“每次开机都设置”的修正。这两台节点用
+我们第一轮的节点来自更早的启动模板，那时还没有“每次开机都设置”的修正。这两台节点用
 [scripts/apply-trn2-host-tuning.sh](scripts/apply-trn2-host-tuning.sh) 得到了同样的设置：它把当前 user data 里的开机服务
 装到正在运行的节点上。新的启动模板版本只能通过滚动更新用到 Capacity Block 节点组上，而滚动更新需要块里有一台空闲
-实例；两台节点都在运行时没有。从零开始时，本步的启动模板已经包含这个修正；只有从旧版本启动模板起来的节点才需要
-`apply-trn2-host-tuning.sh`。
+实例；两台节点都在运行时没有。从零重跑用的是本步的启动模板，已包含这个修正，`check-trn2-node.sh` 在两台新节点上都读到
+`vm.max_map_count=1048576`。只有从旧版本启动模板起来的节点才需要 `apply-trn2-host-tuning.sh`。
 
 ## 第 4 步：控制器和 DRA 驱动
 
@@ -355,13 +385,13 @@ bash deploy/eks/scripts/label-pd-node.sh <节点 B> decode
 **Capacity Block 到期**：EKS 会在节点组的 Auto Scaling 组里加一个定时动作，**在预留结束前 40 分钟**把节点组缩到 0；
 EC2 在结束前 30 分钟开始终止实例。不要修改或删除这个定时动作。新节点是冷启动（第 8 步），安排启动时要算上这段时间。
 
-实测：第一台节点在实例启动后约 3 分钟 Ready，在节点组创建后约 4 分钟通过检查。第二台的时间没有参考价值（它等的是
-第一版脚本的 Elastic IP 竞态）。Capacity Block 里一台实例终止后，要过 21～22 分钟才空出位置。
+实测（从零重跑）：节点组创建后约 4 分钟两台节点都 Ready，约 5 分钟通过检查（包括修好 `check-trn2-node.sh` 后的一次重跑）。
+Capacity Block 里一台实例终止后，要过 21～22 分钟才空出位置。
 
 ## 第 6 步：构建并推送镜像
 
-**状态：** `build`、`check` 和裸机冒烟测试已实测验证（第 2 项）；推送我们用的是构建机上的 `docker push`，不是
-`build_push.sh push`
+**状态：** 已实测验证：`build`、`repo`、`push`、`scan` 在从零重跑中于一台没有 Neuron 设备的 x86 主机上运行；`check` 和
+裸机冒烟测试在第一轮于 trn2 主机上运行，用的是第一轮的镜像（第 2 项）
 
 这一步不需要集群，第 8 步之前任何时候都可以做。在构建机上、本仓库的 checkout 里：
 
@@ -407,13 +437,13 @@ bash $S serve prefill <PF IP> <DEC IP>          bash $S serve decode <PF IP> <DE
 
 缓存为空时，decode 在服务容器启动后 8 分钟就绪；prefill 用了 48 分钟（decode 建 store 的同时，它在编译并生成 weight cache）。
 
-实测：在 trn2 主机上构建 8 分钟（基础镜像已拉好）；镜像解压后 20.7 GB，在 ECR 里 6.28 GB；推送没有计时；在 trn2 节点上
-拉取 54～58 秒。
+实测：在 x86 主机上构建 10 分钟，含拉取基础镜像（从零重跑；在 trn2 主机上、基础镜像已拉好时 8 分钟）；推送和扫描 4 分钟；
+镜像解压后约 20 GB，在 ECR 里 6.3 GB；在 trn2 节点上拉取 54～58 秒。
 
 ## 第 7 步：把模型放到 S3
 
-**状态：** pod 从 S3 前缀复制模型已实测验证（第 3、6 项）；下面的命令是仅文档：我们的模型是用自己的备份脚本从节点上
-已有的副本上传的（85 个文件，下载回来后逐个按 sha256 核对过）
+**状态：** 已实测验证（从零重跑，按下文在 EKS 集群一台 trn2 节点的 debug 容器里运行；上传到同一个已开版本控制的前缀，
+新的 `SHA256SUMS` 与原来的逐个文件一致）
 
 pod 把模型从 `MODEL_S3_URI` 复制到节点的 NVMe，并按该前缀下的 `SHA256SUMS` 逐个文件核对。先把模型放上去（只需一次），
 在一台 `/mnt/nvme` 下有约 520 GB 空闲的 Linux 机器上（例如主教程的 trn2 节点），以 root 执行，并使用有该桶写权限的凭证。
@@ -457,8 +487,8 @@ aws s3 cp /tmp/SHA256SUMS ${MODEL_S3_URI}SHA256SUMS
   的下载缓存（`.cache/`）和 `__pycache__` 是工具文件，不是模型内容。
 - pod 经 `<cluster>-model-reader` 角色（第 1 步）读这个前缀；其他对象都没有权限。
 
-实测：从 S3 复制到一台节点 50 分钟（下载 43.5 分钟，sha256 校验 6.5 分钟），两台节点同时进行。同时传多个文件时约
-530 MB/s，最后只剩两个约 101 GB 的文件时每台节点约 200 MB/s。
+实测（从零重跑，在 trn2 节点上）：下载并校验 3 分钟，生成校验和清单 7 分钟，上传 11 分钟（约 735 MiB/s）。pod 从 S3 复制到
+节点（第 8 步）54 分钟，两台节点同时进行；最后两个约 101 GB 的文件复制得慢一些。
 
 ## 第 8 步：部署 prefill、decode 和 balancer
 
@@ -495,21 +525,22 @@ balancer 没有任何 capability。
 图片输入：`EKS_ENV` 文件里 `VISION=on`（我们的实测；同[打开或关掉图片](../../README.zh-CN.md#打开或关掉图片)）。要改，设好
 `VISION`，运行 `05-deploy-workloads.sh pd`，再重启两个 PD Deployment。
 
-新节点上的启动时间（我们这次实测，NVMe 为空，编译缓存为空）：
+新节点上的启动时间（从零重跑实测，NVMe 为空，编译缓存为空）：
 
 | 阶段 | prefill | decode |
 |---|---|---|
-| `fetch-model`（S3 复制 + sha256） | 50 分钟 | 50 分钟 |
-| `prepare` | 9 秒（token map） | 19 分钟（weight store，1.1 TB） |
-| `server` 到 Ready（prefill：weight cache 810 GB + 编译） | 43 分钟 | 8 分钟 |
-| **从 `05-deploy-workloads.sh all` 到 pod Ready** | **94 分钟** | **79 分钟** |
+| `fetch-model`（S3 复制 + sha256） | 54 分钟 | 54 分钟 |
+| `prepare` | 9 秒（token map） | 19 分钟（weight store，1.2 TB） |
+| `server` 到 Ready（prefill：weight cache 869 GB + 编译） | 42 分钟 | 8 分钟 |
+| **从 `05-deploy-workloads.sh all` 到 pod Ready** | **98 分钟** | **83 分钟** |
 
 编译缓存是在新节点上从空开始编译的，没有从备份恢复；派生缓存也没有恢复，由服务自己生成。
-同一批节点、数据仍在 NVMe 上时重启：prefill 容器重启后 16.3 分钟 Ready（一次节点重启之后；decode 的重启没有测）。
+同一批节点、数据仍在 NVMe 上时重启（对两个 PD Deployment 做 `kubectl rollout restart`）：服务容器启动后 prefill 16.3 分钟、
+decode 6.4 分钟 Ready；从执行命令到两个都 Ready 共 17 分钟。
 
 ## 第 9 步：ALB
 
-**状态：** HTTP 已实测验证（第 4 项：配置、沉默请求、断开和排空节点通过；滚动重启子项按原文判 FAIL，见
+**状态：** HTTP 已实测验证（第 4 项：从零重跑中全部 ALB 检查通过；因第一轮滚动重启的子项，第 4 项仍为 FAIL，见
 [验证情况](#验证情况)）；HTTPS 为仅文档
 
 `05-deploy-workloads.sh ingress`（包含在 `all` 里）apply Ingress 并打印 ALB 的属性。AWS Load Balancer Controller 创建的
@@ -586,6 +617,10 @@ bash deploy/eks/validate/agentx_job.sh <dir>                      # 第 5 项：
   1 个 token，与 [validate/gate_reference.json](validate/gate_reference.json) 比较）、README 的每个请求示例
   （`readme_examples.py`；测试图片是 checkpoint 里的 `inference/examples/images/carrots.jpeg`）、README 的结构化输出脚本和冒烟测试。
   门禁提示词的 token id 文件是插件测试工具的测试数据，不在本仓库里：`gate_first.py` 是给手里有这些文件的运维做回归检查用的。
+- 门禁检查只有作为 PD pod Ready 之后的第一批模型请求才算数。单独重做它（我们的第一次 trace 跟踪被 API server 断开后
+  就这样重做过）：`trace_follow.sh start <trace dir>`，重启两个 PD Deployment（[运维](#运维)），等两个都 Ready，再运行
+  `gate_first.py --url $ALB_URL --ids-dir <ids dir> --out <dir>`、
+  `gate_quiet.py --trace-dir <trace dir> --gate <dir>/gate_first.json --out <dir>` 和 `trace_follow.sh stop <trace dir>`。
 - `<model meta dir>`：checkpoint 里除权重外的文件（`aws s3 sync $MODEL_S3_URI <dir> --exclude '*.safetensors'`），作客户端
   tokenizer 用。
 - `alb_checks.py` 需要 `kubectl` 权限，包括 `kubectl exec` 进 balancer pod（pod 内的 TCP 探测记下它何时不再接受连接），
@@ -676,18 +711,19 @@ Handler）。AWS 之外的服务器见 [Amazon EKS Hybrid Nodes](https://docs.aw
 
 | 情况 | 怎么做 |
 |---|---|
-| 重启服务 | `kubectl -n $NAMESPACE rollout restart deployment/dsv41-prefill deployment/dsv41-decode`；在同一批节点上启动，复用 NVMe 上的模型和缓存（实测：prefill 容器重启后 16.3 分钟 Ready） |
+| 重启服务 | `kubectl -n $NAMESPACE rollout restart deployment/dsv41-prefill deployment/dsv41-decode`；在同一批节点上启动，复用 NVMe 上的模型和缓存（实测：执行命令后 17 分钟两个都 Ready） |
 | 切换图片输入 | 设 `VISION`，运行 `05-deploy-workloads.sh pd`，重启两个 PD Deployment |
 | 更新 balancer | `kubectl -n $NAMESPACE rollout restart deployment/dsv41-balancer`；正在进行的流式请求会完成 |
 | trn2 节点被替换 | 新节点的 NVMe 是空的：给新节点打角色标签（`label-pd-node.sh`）；pod 重新复制模型并冷启动。公有子网做法还要再运行 `attach-trn2-eip.sh` |
 | Capacity Block 到期 | EKS 在结束前 40 分钟把 trn2 节点组缩到 0；想自己选时间就提前运行 `03-create-trn2-nodegroup.sh 0` |
-| 操作系统补丁 | 不要让 EKS 节点参加会重启机器的原地补丁（例如账号级 Systems Manager 补丁基线加 `RebootIfNeeded`）：我们这一轮里它在没有排空的情况下重启了 prefill 节点和一台 CPU 节点，prefill 停了 16 分钟。改用新的 AMI release，通过节点组更新来更新节点（trn2 节点组要求 Capacity Block 里有一台空闲实例） |
+| 操作系统补丁 | 不要让 EKS 节点参加会重启机器的原地补丁（例如账号级 Systems Manager 补丁基线加 `RebootIfNeeded`）：我们第一轮里它在没有排空的情况下重启了 prefill 节点和一台 CPU 节点，prefill 停了 16 分钟。改用新的 AMI release，通过节点组更新来更新节点（trn2 节点组要求 Capacity Block 里有一台空闲实例） |
 | 基准测试和重负载客户端 | 放在集群里跑，例如 `validate/agentx_job.sh`，不要放在小的控制机上 |
 | 日志 | `kubectl -n $NAMESPACE logs deploy/dsv41-prefill`（以及 `-c fetch-model`、`-c prepare`）；服务日志也在节点的 `/mnt/k8s-disks/0/dsv41/*/logs` 下 |
 
 ## 清理
 
-**状态：** 仅文档（我们保留了资源，没有删除）；`teardown.sh --plan` 对我们的集群只读跑过
+**状态：** 已实测验证：从零重跑一开始就对第一轮的集群运行了 `teardown.sh --plan` 和 `--yes`（约 40 分钟，包括修好等待
+之后的一次重跑）。从零重跑的环境保留运行
 
 ```bash
 bash deploy/eks/scripts/teardown.sh --plan    # 只读：列出会删什么、保留什么；TEARDOWN PLAN OK

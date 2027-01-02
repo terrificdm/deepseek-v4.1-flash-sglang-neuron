@@ -21,7 +21,7 @@
 
 **在 Amazon EKS 上部署：** [deploy/eks/](deploy/eks/README.zh-CN.md) 在 EKS 集群上部署同一套服务（托管节点组，trn2 用
 Capacity Block，Neuron 和 EFA 设备经 DRA 分配，前面是 ALB），附脚本、manifest 和镜像构建。其中的
-[验证情况](deploy/eks/README.zh-CN.md#验证情况)一节写明了我们跑过哪些部分、哪些检查没有通过。
+[验证情况](deploy/eks/README.zh-CN.md#验证情况)一节写明了我们跑过哪些部分（包括一次按手册命令的从零重建）、哪些检查没有通过。
 
 ## 目录
 

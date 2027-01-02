@@ -24,7 +24,7 @@ the site settings → build the node-local data → start the pair → send requ
 **On Amazon EKS:** [deploy/eks/](deploy/eks/README.md) deploys the same service on an EKS cluster (managed node
 groups, trn2 on a Capacity Block, Neuron and EFA devices through DRA, an ALB in front), with the scripts, manifests
 and image build. Its [What was validated](deploy/eks/README.md#what-was-validated) section says which parts we ran
-and which checks failed.
+(including a from-zero rebuild with the guide's own commands) and which checks failed.
 
 ## Contents
 

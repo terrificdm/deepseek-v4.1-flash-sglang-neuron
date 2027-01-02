@@ -20,9 +20,11 @@ what changes on Kubernetes: infrastructure, image, manifests and load balancer. 
 >   ([What was validated](#what-was-validated)).
 > - **Documentation only**: written from the AWS and Neuron documentation; we did not run it.
 >
-> Validated on 2027-01-01 and 2027-01-02 with EKS 1.37 and two trn2.48xlarge on a Capacity Block: items 1-3 pass,
-> item 4 fails on one sub-check of the rolling restart, item 6 fails because the live state was not produced by this
-> text alone; we did not verify a from-zero run end to end ([What was validated](#what-was-validated)).
+> Validated on 2027-01-01 and 2027-01-02 with EKS 1.37 and two trn2.48xlarge on a Capacity Block, including a
+> from-zero rebuild with this guide's commands. Items 1-3 pass. Item 4 fails on one sub-check of the first round's
+> rolling restart. Item 6 fails because the test account's own automation changed the nodes. Item 7 fails on an
+> access entry that EKS creates itself and on third-party files in the image
+> ([What was validated](#what-was-validated)).
 
 ## Contents
 
@@ -94,48 +96,86 @@ Why these choices:
 
 ## What was validated
 
-We ran this guide once, on 2027-01-01 and 2027-01-02 in us-east-2: EKS 1.37, the AL2023 Neuron AMI release
-1.37.4-20261225, two trn2.48xlarge on a Capacity Block, two m7i.xlarge CPU nodes, the chart versions of
-[Prerequisites](#prerequisites), VPC with public subnets (the validation variant of
-[Prerequisites](#prerequisites)), `VISION=on`. The criteria were written down before the first measurement and not
-changed afterwards to turn a FAIL into a PASS.
+We ran this guide in us-east-2 with EKS 1.37, the AL2023 Neuron AMI release 1.37.4-20261225, two trn2.48xlarge on a
+Capacity Block, two m7i.xlarge CPU nodes, the chart versions of [Prerequisites](#prerequisites), a VPC with public
+subnets (the validation variant of [Prerequisites](#prerequisites)) and `VISION=on`. The criteria were written down
+before the first measurement and not changed afterwards to turn a FAIL into a PASS.
+
+There were two rounds:
+
+- **First round** (2027-01-01 and 2027-01-02): the cluster was built while this guide was written, and several fixes
+  were made on the live cluster.
+- **From-zero round** (2027-01-02): `teardown.sh --yes` deleted everything the guide creates (it kept the ECR
+  repository, the model in S3 and the Elastic IPs). Then we ran Steps 1-10 again with this guide's commands on new
+  nodes, including the image build and push (new tag) and the model download and upload. No compile cache and no
+  derived cache was restored. The times in the steps below are from this round. Items 1, 3 and 6 are judged on this
+  round; items 2 and 5 were not repeated.
 
 | Item | Result | Numbers |
 |---|---|---|
-| 1. Cluster and nodes: 2 trn2 nodes Ready in the managed node group on the Capacity Block; 16 Neuron and 16 EFA devices published by DRA on each; NVMe RAID0 mounted; 2 CPU nodes Ready in the PD AZ; CoreDNS on both CPU nodes | **PASS** | each trn2 node: 16 Neuron and 16 EFA DRA devices, equal to the devices on the host; RAID0 of 4 NVMe drives; no device plugin; CoreDNS one replica per CPU node |
-| 2. Image: a container pair on two plain trn2 hosts serves a text request, an image request and the 16 gate prompts with the reference first tokens | **PASS** | gate 16/16; chat and image requests OK; containers not privileged, all capabilities dropped except `IPC_LOCK` |
-| 3. Through the ALB: every request example of the main README, and the 16 gate prompts with the reference first tokens | **PASS** | gate 16/16 (the first client requests after the pods were Ready); README examples 26/26; structured output 10/10 JSON and 10/10 tool calls; smoke test 14/14 |
-| 4. ALB: a non-streamed request silent for more than 60 s completes; a client disconnect mid-stream makes the decode release the request; a rolling restart of the balancer and the drain of a CPU node fail no request | **FAIL** (sub-check 4.c) | settings as in Step 9: PASS. Silent request: no byte for 253 s, then 30000 tokens: PASS. Disconnect: the client closed at 597 tokens, decode released the request at once: PASS. Rolling restart (4.c): FAIL, see below. CPU node drain (4.d): 4/4 long streams and 518/518 short requests succeeded: PASS |
-| 5. AgentX c16, 15 minutes (recorded, no threshold) | recorded | 494.9 tok/s output, TPOT p50 13.28 ms, TTFT mean 0.867 s and p90 1.390 s, 472 successful requests, 0 errors, cache hit rate 0.961. Run as a Job on the decode node against the balancer Service inside the cluster, **not through the ALB**, with the servers in their deployed configuration, so the numbers are not comparable with the main tutorial's benchmark table |
-| 6. The run used this guide's files and commands on new nodes, with no restored derived caches | **FAIL** (sub-check 6.a) | no derived cache and no compile cache was restored (PASS); but the live state was not produced by this text alone, see below |
-| 7. Security checks before publishing (repository content, IAM, ECR, S3, endpoint, pod privileges, image) | checked before publishing | `validate/security_scan.sh`, `aws_security_checks.sh` and `image_scan.sh`; this guide was published only after they passed |
-| Documentation only: private subnets with NAT, HTTPS, GPU node group, more PD sets and AZs, device-plugin fallback, joining existing nodes, teardown | documentation only | not run (`teardown.sh --plan` was run, read-only) |
+| 1. Cluster and nodes: 2 trn2 nodes Ready in the managed node group on the Capacity Block; 16 Neuron and 16 EFA devices published by DRA on each; NVMe RAID0 mounted; 2 CPU nodes Ready in the PD AZ; CoreDNS on both CPU nodes | **PASS** (both rounds) | each trn2 node: 16 Neuron and 16 EFA DRA devices, equal to the devices on the host; RAID0 of 4 NVMe drives; no device plugin; CoreDNS one replica per CPU node |
+| 2. Image: a container pair on two plain trn2 hosts serves a text request, an image request and the 16 gate prompts with the reference first tokens | **PASS** (first round) | gate 16/16; chat and image requests OK; containers not privileged, all capabilities dropped except `IPC_LOCK`. This ran with the first-round image; the from-zero round built and pushed a new image with the same scripts and did not repeat the bare-metal run |
+| 3. Through the ALB: every request example of the main README, and the 16 gate prompts with the reference first tokens | **PASS** (both rounds) | from zero: gate 16/16, sent 5 s after both PD pods were Ready, and the balancers' request trace shows no model request before it; README examples 26/26; structured output 10/10 JSON and 10/10 tool calls; smoke test passed |
+| 4. ALB: a non-streamed request silent for more than 60 s completes; a client disconnect mid-stream makes the decode release the request; a rolling restart of the balancer and the drain of a CPU node fail no request | **FAIL** (first-round sub-check 4.c) | from zero, all pass: settings as in Step 9; silent request: no byte for 254.5 s, then 30000 tokens; disconnect at 597 tokens, decode released the request at once; rolling restart: 4/4 long streams and 245/245 short requests; CPU node drain: 4/4 long streams and 588/588 short requests. First round: the same checks passed except 4.c, see below |
+| 5. AgentX c16, 15 minutes (recorded, no threshold) | recorded (first round) | 494.9 tok/s output, TPOT p50 13.28 ms, TTFT mean 0.867 s and p90 1.390 s, 472 successful requests, 0 errors, cache hit rate 0.961. Run as a Job on the decode node against the balancer Service inside the cluster, **not through the ALB**, so the numbers are not comparable with the main tutorial's benchmark table |
+| 6. From zero: the run used only this guide's files and commands, on new nodes, with no restored caches | **FAIL** (sub-check 6.a) | no derived cache and no compile cache was restored; the servers built them (prefill weight cache 869 GB, decode weight stores 1176 GB): PASS. 6.a: the account's own automation changed the nodes, see below |
+| 7. Security checks before publishing (repository content, IAM, ECR, S3, endpoint, pod privileges, image) | **FAIL** (7.e, 7.h) | `validate/security_scan.sh`, `aws_security_checks.sh` and `image_scan.sh` against the from-zero environment: repository content, IAM, ECR, S3, endpoint, pod privileges, IMDSv2 and security groups pass; three sub-checks fail, see below |
+| Documentation only: private subnets with NAT, HTTPS, GPU node group, more PD sets and AZs, device-plugin fallback, joining existing nodes; `build_push.sh check` | documentation only | not run |
 
-**Why item 4 is FAIL.** The rolling-restart check said that at least one long stream must end after the old balancer
-pod's `deletionTimestamp`. Kubernetes sets that field to the delete request plus the grace period (900 s here), and
-kills the pod at that moment, so a stream served by the old pod cannot end after it. We judged 4.c FAIL under that
-wording. An independent review kept the FAIL; we did not relax the rule after measuring. Everything else in 4.c
-held: 4 of 4 long streams and 260 of 260 short requests succeeded. A second rolling restart, judged by a stricter
-criterion written down before it ran (each stream tied to its balancer pod, ending after that pod's stop signal and
-after its ALB target started draining), passed; it is recorded, and it does not change the 4.c result. The node
-drain (4.d) passed under the same stricter criterion. An earlier drain run under that criterion failed because the
-check read only the current decode log after the kubelet rotated it at 10 MiB; the fixed check passed on the next
-run, which is the result above.
+**Why item 4 is FAIL.** The first round's rolling-restart check said that at least one long stream must end after
+the old balancer pod's `deletionTimestamp`. Kubernetes sets that field to the delete request plus the grace period
+(900 s here), and kills the pod at that moment, so a stream served by the old pod cannot end after it. We judged 4.c
+FAIL under that wording. An independent review kept the FAIL; we did not relax the rule after measuring. Everything
+else in 4.c held: 4 of 4 long streams and 260 of 260 short requests succeeded. Later runs used a stricter criterion
+written down before they ran: each stream is tied to its balancer pod and must end after that pod's stop signal and
+after its ALB target started draining. Under it, a second first-round restart, the first-round drain and the
+from-zero restart and drain all passed. They are recorded and do not change the 4.c result.
 
-**Why item 6 is FAIL, step by step.** Each step below was run with this directory's scripts, and every script fix
-was re-run with the fixed script. Some live state came from elsewhere, so we do not claim a from-zero run of this
-text end to end.
+**Why item 6 is FAIL.** In the from-zero round every step ran with this guide's files and commands. The account the
+validation ran in has its own automation, which changed all four new nodes and both node roles before any check ran:
 
-| Step | How it ran |
-|---|---|
-| Prerequisites, 1, 4, 9 | with the guide's scripts, as written |
-| 2 | with `01-create-cluster.sh`; the first `eksctl create cluster` was stopped during control-plane creation to enlarge the CPU root volume, then the fixed script was re-run until `CREATE_CLUSTER OK` |
-| 3 | with `02-trn2-launch-template.sh` (launch template version 1); not re-run after the `vm.max_map_count` fix in the user data (Step 3) |
-| 5 | with `03-create-trn2-nodegroup.sh`; the nodes came from launch template version 1 and got the same tuning through `apply-trn2-host-tuning.sh`; the second node was rebooted by hand twice (after the Elastic IP race of the first script version, and to test the tuning after a reboot) |
-| 6 | built with `build_push.sh build` on a trn2 host; pushed with `docker push` from that host, not with `build_push.sh push` |
-| 7 | the model was uploaded by our backup script from a node's existing copy, not by the commands of Step 7; the pods' copy from S3 is validated |
-| 8 | with `05-deploy-workloads.sh`; one manual `kubectl rollout restart` of the balancer before the PD servers existed (the script now applies the Ingress first) |
-| 10 | with the `validate/` scripts; the account's patch automation rebooted the prefill node and a CPU node once during the run (see [Operations](#operations)) |
+> **Account-level automation observed in the validation account (not created by this guide).** After node roles and
+> instances were created, the account's compliance automation attached `AmazonSSMManagedInstanceCore`, added the
+> instances to an account patch group, ran software inventory, and installed a host monitoring agent. The agent added
+> host RPMs and a root systemd service, removed the stock `audit` RPM, and masked `systemd-journald-audit.socket`; it
+> also kept an outbound HTTPS connection. The application pods did not use the node role (IMDSv2 was required with
+> hop limit 1). Your account may apply different controls. Inventory and pre-register unavoidable account controls
+> before benchmarking or strict from-zero validation, or use an account/OU where they are disabled. A patch, reboot,
+> agent change, or other mid-run mutation must still be disclosed and re-tested; it is not a command from this guide.
+
+The criterion requires that no live state comes from outside the guide. New nodes would get the same changes, so
+the round could not meet it, and 6.a is FAIL. This does not change the results of items 1, 3 and 4 of that round.
+(In the first round, 6.a failed for other reasons: a stopped `eksctl create cluster`, hand reboots of a trn2 node, a
+patch reboot by the same automation, and an image push and model upload not done with this guide's commands.)
+
+**Why item 7 is FAIL.** Three sub-checks fail under their written wording. None of them is a credential of this
+deployment, and we did not relax the rules after measuring:
+
+- **Access entries (7.e)**: the check expected exactly the admin role and the two node roles. EKS creates one more
+  entry in every cluster, for its service-linked role `AWSServiceRoleForAmazonEKS` (Kubernetes group `eks:managed`,
+  used by Cluster Insights, Pod Identity and EKS events). Only EKS can assume that role. We left the entry in place.
+- **No weights in the image (7.h)**: the image holds one `*.safetensors` file, a 1.4 MB table of Hadamard matrices
+  that ships inside the `compressed-tensors` Python package (an SGLang dependency). It is not model weights.
+- **No secrets in the layers added on top of the DLC (7.h)**: the secret patterns match 87 times, all in third-party
+  packages and SGLang source. 85 are public test fixtures and names: PyCryptodome self-test keys, a PEM marker in an
+  SGLang test, `hf_hub` symbol names in a compiled library, AWS secret-key parameter names in code and `token:`
+  type annotations. The other 2 are one Hugging Face test token that `transformers` ships in `testing_utils.py` and
+  its `.pyc`; upstream says it only works on their sandboxed CI. We did not check whether it still works. It is in
+  the private image only, not in this repository; a later image build should remove it.
+
+Fixes made during the from-zero round. Each one is in this directory, and the affected step was run again with it:
+
+| Step | Problem | Fix |
+|---|---|---|
+| 5 | `check-trn2-node.sh` exited without a result when its first host check came back empty; the node group step reported 1 of 2 nodes | the check retries the host check and reports an empty result |
+| 6 | the build host had no trn2 device, so `build_push.sh all` stopped at `check`; `scan` ran before ECR had created the scan | the guide runs `build repo push scan` one by one without `check`; `scan` waits for the scan on push |
+| 7 | the debug container had no `ensurepip` for the download tool's venv | install `python3-venv` first |
+| Teardown | the CLI waiter gave up after 20 minutes while the trn2 instances were still terminating | wait up to 60 minutes and resume a deletion in progress |
+| 10 | the API server closed long `kubectl logs -f` streams, so a check could miss log lines | `trace_follow.sh` and `alb_checks.py` resume a dropped stream from its last line and record each reconnect; the gate check is run after a PD restart with the trace followed from before Ready |
+
+Two more deviations, both in the run log: Step 7 ran on a trn2 node of the first-round cluster before the teardown
+(the control host's disk was too slow for 510 GB), and one rolling-restart run was void because an operator command
+stopped its log follower; it was run again.
 
 ## Prerequisites
 
@@ -235,9 +275,9 @@ bash deploy/eks/iam/create-iam.sh            # CREATE_IAM OK
 | `<cluster>-aws-lbc` | AWS Load Balancer Controller through Pod Identity | the controller's published policy v3.8.0 ([iam/](iam/), checked by sha256) |
 | `<cluster>-model-reader` | prefill and decode pods (`<namespace>/dsv41-pd`) through Pod Identity | `s3:GetObject` on the model prefix, `s3:ListBucket` limited to it |
 
-Account-specific side effect seen in the test account: an account compliance automation (an SSM onboarding Lambda)
-attached `AmazonSSMManagedInstanceCore` to the node role after the nodes launched. The script does not add it. Pods
-cannot use the node role (IMDSv2 hop limit 1), so this was left in place; check whether your account does the same.
+In the test account, the account's own compliance automation attached `AmazonSSMManagedInstanceCore` to both node
+roles after the nodes launched and changed the nodes ([What was validated](#what-was-validated)). The script does not
+add it. Pods cannot use the node role (IMDSv2 hop limit 1), so it was left in place; check what your account does.
 
 Each Pod Identity trust policy accepts only the EKS Pod Identity service for this account and this cluster, and only
 the one namespace and service account. eksctl creates the cluster service role.
@@ -269,14 +309,13 @@ node update or failure stops the balancer and CoreDNS together.
 The script checks the cluster, the endpoint, the access entry, the add-ons, the CPU nodes and the CoreDNS placement.
 Control-plane logging to CloudWatch is off in the template; turn it on for production (the template shows how).
 
-Measured: 19 minutes from the first run to `CREATE_CLUSTER OK`, including a stopped first run and re-runs of the
-fixed script (what item 6 counts against us); an uninterrupted run was not timed. Right after the control plane is
-created, CoreDNS reports `DEGRADED` until the CPU nodes join; the script waits for it.
+Measured (from-zero round): 15 minutes to `CREATE_CLUSTER OK`. Right after the control plane is created, CoreDNS
+reports `DEGRADED` until the CPU nodes join; the script waits for it.
 
 ## Step 3. trn2 launch template
 
-**Status:** validated live (item 1), with launch template version 1; the `vm.max_map_count` boot fix below came
-later (see the end of this step)
+**Status:** validated live (item 1; the from-zero round used this step's launch template with the
+`vm.max_map_count` boot service)
 
 ```bash
 bash deploy/eks/scripts/02-trn2-launch-template.sh   # TRN2_LAUNCH_TEMPLATE OK
@@ -307,12 +346,13 @@ Two things we found on that AMI:
 - The AMI boots with `intel_idle.max_cstate=1 processor.max_cstate=1`, so there is no deep idle state to turn off;
   the service finds none, and the check confirms that no deep idle state is usable.
 
-Our first-round nodes came from launch template version 1, written before the every-boot fix. They got the same
+Our first-round nodes came from an earlier launch template, written before the every-boot fix. They got the same
 setting through [scripts/apply-trn2-host-tuning.sh](scripts/apply-trn2-host-tuning.sh), which installs the boot
 service of the current user data on a running node. A new launch template version reaches a Capacity Block node
 group only through a rolling update, which needs a free instance in the block; there was none while both nodes ran.
-From zero, the launch template of this step already has the fix; you need `apply-trn2-host-tuning.sh` only for nodes
-launched from an older version.
+The from-zero round used the launch template of this step, which has the fix, and `check-trn2-node.sh` found
+`vm.max_map_count=1048576` on both new nodes. You need `apply-trn2-host-tuning.sh` only for nodes launched from an
+older version.
 
 ## Step 4. Controllers and DRA drivers
 
@@ -384,14 +424,14 @@ bash deploy/eks/scripts/label-pd-node.sh <node B> decode
 **40 minutes before the reservation ends**; EC2 starts terminating the instances 30 minutes before the end. Do not
 edit or delete that action. A new node starts cold (Step 8), so plan starts with that time in mind.
 
-Measured: the first node was Ready about 3 minutes after its instance launched and passed the check about 4 minutes
-after the node group was created. The second node's time is not representative (it waited for the Elastic IP race
-of the first script version). An instance terminated in the Capacity Block took 21-22 minutes to free its slot.
+Measured (from-zero round): both nodes were Ready about 4 minutes after the node group was created and passed the
+check about 5 minutes after it (including a re-run after the `check-trn2-node.sh` fix). An instance terminated in
+the Capacity Block took 21-22 minutes to free its slot.
 
 ## Step 6. Build and push the image
 
-**Status:** validated live (item 2) for `build`, `check` and the bare-metal smoke test; we pushed with `docker push`
-from the build host instead of `build_push.sh push`
+**Status:** validated live: `build`, `repo`, `push` and `scan` in the from-zero round on an x86 host without a Neuron
+device; `check` and the bare-metal smoke test in the first round on trn2 hosts, with the first-round image (item 2)
 
 This step needs no cluster; run it at any time before Step 8. On the build host, from a checkout of this repository:
 
@@ -442,14 +482,14 @@ bash $S serve prefill <PF IP> <DEC IP>          bash $S serve decode <PF IP> <DE
 On empty caches the decode was up 8 minutes after its server container started; the prefill 48 minutes (compiling
 and building its weight cache while the decode built its stores).
 
-Measured: build 8 minutes on a trn2 host (base image already pulled); the image is 20.7 GB unpacked and 6.28 GB in
-ECR; the push was not timed; pull on a trn2 node 54-58 s.
+Measured: build 10 minutes on an x86 host including the pull of the base image (from-zero round; 8 minutes on a trn2
+host with the base image already pulled); push and scan 4 minutes; the image is about 20 GB unpacked and 6.3 GB in
+ECR; pull on a trn2 node 54-58 s.
 
 ## Step 7. Put the model in S3
 
-**Status:** validated live (items 3, 6) for the pods' copy from the S3 prefix; documentation only for the commands
-below: our model was uploaded by our own backup script from a node's existing copy (85 files, each checked by
-sha256 after a download back)
+**Status:** validated live (from-zero round, on a trn2 node of an EKS cluster in a debug container, as below; the
+upload went to the same prefix, which is versioned, and its `SHA256SUMS` matched the earlier one for every file)
 
 The pods copy the model from `MODEL_S3_URI` to the node's NVMe and check every file against `SHA256SUMS` at that
 prefix. Put it there once, from a Linux machine with about 520 GB free under `/mnt/nvme` (for example a trn2 node of
@@ -495,9 +535,9 @@ debug pod, then `kubectl delete $P`.
   The Hugging Face download cache (`.cache/`) and `__pycache__` are tool files, not model content.
 - The pods read the prefix through the `<cluster>-model-reader` role (Step 1); nothing else has access.
 
-Measured: copy from S3 to one node 50 min (download 43.5 min, sha256 check 6.5 min), both nodes at the same time.
-The copy ran at about 530 MB/s while many files were in flight and about 200 MB/s per node for the two ~101 GB
-files at the end.
+Measured (from-zero round, on a trn2 node): download and check 3 minutes, checksum list 7 minutes, upload
+11 minutes (about 735 MiB/s). Copy from S3 to the nodes by the pods (Step 8): 54 minutes, both nodes at the same
+time; the copy is slower for the two ~101 GB files at the end.
 
 ## Step 8. Deploy prefill, decode and the balancer
 
@@ -536,24 +576,25 @@ over the image's software directories would hide it). The balancer has no capabi
 Image input: `VISION=on` in the `EKS_ENV` file (our run; as in [Images on or off](../../README.md#images-on-or-off)).
 To change it, set `VISION`, run `05-deploy-workloads.sh pd` and restart the two PD Deployments.
 
-Start times on new nodes (measured in our run, empty NVMe, empty compile caches):
+Start times on new nodes (measured in the from-zero round, empty NVMe, empty compile caches):
 
 | Phase | prefill | decode |
 |---|---|---|
-| `fetch-model` (S3 copy + sha256) | 50 min | 50 min |
-| `prepare` | 9 s (token map) | 19 min (weight stores, 1.1 TB) |
-| `server` until Ready (prefill: weight cache 810 GB + compilation) | 43 min | 8 min |
-| **pod Ready, from `05-deploy-workloads.sh all`** | **94 min** | **79 min** |
+| `fetch-model` (S3 copy + sha256) | 54 min | 54 min |
+| `prepare` | 9 s (token map) | 19 min (weight stores, 1.2 TB) |
+| `server` until Ready (prefill: weight cache 869 GB + compilation) | 42 min | 8 min |
+| **pod Ready, from `05-deploy-workloads.sh all`** | **98 min** | **83 min** |
 
 The compile caches were compiled from empty on the new nodes, not restored from a backup, and no derived cache
 was restored: the servers built them.
-A restart on the same nodes with the data still on NVMe: the prefill was Ready 16.3 minutes after its container
-restarted (after a node reboot; the decode restart was not measured).
+A restart on the same nodes with the data still on NVMe (`kubectl rollout restart` of both PD Deployments): the
+prefill was Ready 16.3 minutes and the decode 6.4 minutes after its server container started; 17 minutes from the
+command until both were Ready.
 
 ## Step 9. The ALB
 
-**Status:** validated live for HTTP (item 4: settings, silent request, disconnect and node drain passed; the
-rolling-restart sub-check failed under its written wording, see [What was validated](#what-was-validated));
+**Status:** validated live for HTTP (item 4: in the from-zero round all ALB checks passed; item 4 stays FAIL
+because of the first round's rolling-restart sub-check, see [What was validated](#what-was-validated));
 documentation only for HTTPS
 
 `05-deploy-workloads.sh ingress` (part of `all`) applies the Ingress and prints the ALB's attributes. The AWS Load
@@ -637,6 +678,11 @@ and for `drain` the node of the first balancer pod.
   `inference/examples/images/carrots.jpeg`), the README's structured-output script and its smoke test. The gate
   prompts' token-id files are test data of the plugin's test tooling and are not in this repository:
   `gate_first.py` is a regression check for operators that have them.
+- The gate check counts only as the first model requests after the PD pods are Ready. To repeat it on its own (we
+  did, after the API server closed our first trace followers): `trace_follow.sh start <trace dir>`, restart both PD
+  Deployments ([Operations](#operations)), wait until both are Ready, then
+  `gate_first.py --url $ALB_URL --ids-dir <ids dir> --out <dir>`,
+  `gate_quiet.py --trace-dir <trace dir> --gate <dir>/gate_first.json --out <dir>` and `trace_follow.sh stop <trace dir>`.
 - `<model meta dir>`: the checkpoint's files without the weights
   (`aws s3 sync $MODEL_S3_URI <dir> --exclude '*.safetensors'`), used as the client tokenizer.
 - `alb_checks.py` needs `kubectl` access, including `kubectl exec` into the balancer pods (a TCP probe inside the pod
@@ -737,19 +783,20 @@ Handler). For servers outside AWS, see
 
 | Situation | What to do |
 |---|---|
-| Restart the servers | `kubectl -n $NAMESPACE rollout restart deployment/dsv41-prefill deployment/dsv41-decode`; they start on the same nodes and reuse the model and caches on NVMe (measured: prefill Ready 16.3 minutes after its container restarted) |
+| Restart the servers | `kubectl -n $NAMESPACE rollout restart deployment/dsv41-prefill deployment/dsv41-decode`; they start on the same nodes and reuse the model and caches on NVMe (measured: both Ready 17 minutes after the command) |
 | Switch image input | set `VISION`, `05-deploy-workloads.sh pd`, restart both PD Deployments |
 | Update the balancer | `kubectl -n $NAMESPACE rollout restart deployment/dsv41-balancer`; streams in flight finish |
 | A trn2 node is replaced | its NVMe is empty: label the new node (`label-pd-node.sh`); the pod copies the model and starts cold. Public-subnet variant: run `attach-trn2-eip.sh` again |
 | Capacity Block ends | EKS scales the trn2 node group to 0 40 minutes before the end; to choose the moment, run `03-create-trn2-nodegroup.sh 0` earlier |
-| OS patches | keep the EKS nodes out of in-place patching that reboots them (for example an account-wide Systems Manager patch baseline with `RebootIfNeeded`): in our run it rebooted the prefill node and a CPU node without a drain, and the prefill was down for 16 minutes. Update nodes with a new AMI release through a node group update instead (for the trn2 node group this needs a free instance in the Capacity Block) |
+| OS patches | keep the EKS nodes out of in-place patching that reboots them (for example an account-wide Systems Manager patch baseline with `RebootIfNeeded`): in our first round it rebooted the prefill node and a CPU node without a drain, and the prefill was down for 16 minutes. Update nodes with a new AMI release through a node group update instead (for the trn2 node group this needs a free instance in the Capacity Block) |
 | Benchmarks and heavy clients | run them inside the cluster, for example `validate/agentx_job.sh`, not on a small control host |
 | Logs | `kubectl -n $NAMESPACE logs deploy/dsv41-prefill` (and `-c fetch-model`, `-c prepare`); server logs also under `/mnt/k8s-disks/0/dsv41/*/logs` on the node |
 
 ## Teardown
 
-**Status:** documentation only (we left the resources running); `teardown.sh --plan` was run read-only against our
-cluster
+**Status:** validated live: the from-zero round started with `teardown.sh --plan` and `--yes` against the
+first-round cluster (about 40 minutes, including a re-run after the waiter fix). The from-zero environment is left
+running
 
 ```bash
 bash deploy/eks/scripts/teardown.sh --plan    # read-only: what would be deleted and what is kept; TEARDOWN PLAN OK
