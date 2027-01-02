@@ -16,7 +16,8 @@
 # The cluster and its node groups must carry the tags and settings 01 and 03 create them with, and the cluster may have
 # no other node group; otherwise the run stops with TEARDOWN REFUSED before it deletes anything. Only a "not found"
 # answer counts as absent: any other error of describe-cluster, list-nodegroups or describe-nodegroup (access denied,
-# throttling) stops the run before it deletes anything.
+# throttling) stops the run before it deletes anything; all of these queries run before the first deletion. The wait
+# after delete-nodegroup is the exception: it ends only on "not found" and retries other errors for up to 60 minutes.
 # --plan is read-only: it prints what would be deleted and what is kept. --yes deletes, then checks that the kept
 # resources are still there. kubectl must point at this cluster (checked). Ends with TEARDOWN OK or TEARDOWN PLAN OK.
 source "$(dirname "$0")/lib.sh"
@@ -66,6 +67,11 @@ if cluster_guard TEARDOWN; then
          die "TEARDOWN REFUSED: nothing was deleted" ;;
     esac
   done
+  # the trn2 node group's status is read here, before the first deletion, so that this query cannot stop the run halfway
+  if $TRN2_NG_UP; then
+    NGS=$($AWS eks describe-nodegroup --cluster-name "$CLUSTER_NAME" --nodegroup-name "$TRN2_NODEGROUP" --query nodegroup.status --output text) \
+      || die "TEARDOWN: cannot describe node group $TRN2_NODEGROUP: nothing was deleted"
+  fi
 fi
 
 # 1. Ingress (ALB) and namespace
@@ -77,8 +83,6 @@ fi
 
 # 2. trn2 node group, launch template, EFA security group
 if $TRN2_NG_UP; then
-  NGS=$($AWS eks describe-nodegroup --cluster-name "$CLUSTER_NAME" --nodegroup-name "$TRN2_NODEGROUP" --query nodegroup.status --output text) \
-    || die "TEARDOWN: cannot describe node group $TRN2_NODEGROUP"
   log "2. node group $TRN2_NODEGROUP (its trn2 instances terminate)"
   [ "$NGS" = DELETING ] || run $AWS eks delete-nodegroup --cluster-name "$CLUSTER_NAME" --nodegroup-name "$TRN2_NODEGROUP" --query nodegroup.status --output text
   # trn2 instances can take longer to terminate than the CLI waiter allows (20 minutes): wait up to 60 minutes
