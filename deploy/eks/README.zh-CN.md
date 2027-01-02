@@ -565,8 +565,10 @@ M=deepseek-ai/DeepSeek-V4.1-Flash
 
 ```bash
 bash deploy/eks/validate/cluster_checks.sh <dir>                  # 第 1 项
-PYTHON=<装有 openai 3.76.1 和 anthropic 2.25.0 的 venv>/bin/python \
+bash deploy/eks/validate/trace_follow.sh start <trace dir>   # PD pod Ready 之前：跟随 balancer 的请求 trace
+TRACE_DIR=<trace dir> PYTHON=<装有 openai 3.76.1 和 anthropic 2.25.0 的 venv>/bin/python \
   bash deploy/eks/validate/run_api_checks.sh $ALB_URL <dir> <ids dir> <carrots.jpeg> <model meta dir>   # 第 3 项
+bash deploy/eks/validate/trace_follow.sh stop <trace dir>    # 第 3 项之后
 python3 deploy/eks/validate/alb_checks.py cfg --out <dir>          # 第 4 项：ALB 配置
 python3 deploy/eks/validate/alb_checks.py silent --url $ALB_URL --out <dir>
 python3 deploy/eks/validate/alb_checks.py disconnect --url $ALB_URL --out <dir>

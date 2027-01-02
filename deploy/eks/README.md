@@ -614,8 +614,10 @@ calls, client-side structured output, images, `/v1/messages`, `/v1/responses`.
 
 ```bash
 bash deploy/eks/validate/cluster_checks.sh <dir>                  # item 1
-PYTHON=<venv with openai 3.76.1 and anthropic 2.25.0>/bin/python \
+bash deploy/eks/validate/trace_follow.sh start <trace dir>   # before the PD pods are Ready: the balancer request trace
+TRACE_DIR=<trace dir> PYTHON=<venv with openai 3.76.1 and anthropic 2.25.0>/bin/python \
   bash deploy/eks/validate/run_api_checks.sh $ALB_URL <dir> <ids dir> <carrots.jpeg> <model meta dir>   # item 3
+bash deploy/eks/validate/trace_follow.sh stop <trace dir>    # after item 3
 python3 deploy/eks/validate/alb_checks.py cfg --out <dir>          # item 4: ALB settings
 python3 deploy/eks/validate/alb_checks.py silent --url $ALB_URL --out <dir>
 python3 deploy/eks/validate/alb_checks.py disconnect --url $ALB_URL --out <dir>
