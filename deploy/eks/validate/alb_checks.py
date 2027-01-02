@@ -25,7 +25,8 @@ draining). Every request is recorded.
 
 Evidence rules (ACCEPTANCE 2027-01-02 04:20Z): the decode log is followed (kubectl logs -f) for the whole check,
 from before the idle window of disconnect; the clocks of the decode and balancer nodes are measured against this host
-at the start and the end (ERROR above 1 s uncertainty) and their timestamps converted; client durations and waits use
+at the start and the end (ERROR above 0.25 s uncertainty; a stream must end at or after its anchors plus that
+uncertainty) and their timestamps converted; client durations and waits use
 the monotonic clock. Long streams are matched to decode access lines one to one (least total difference, 2 s, same
 pod IP; ERROR when the best matchings differ in which streams they match). Target health (boto3, one client) and the
 EndpointSlices are sampled on a 1 s schedule and every sample is saved (<name>-samples.json); a gap over 3 s in the
@@ -110,6 +111,9 @@ def annotation_attrs(ann, key):
 
 def cmd_cfg(a):
     aws = os.environ.get("AWS_CLI", "aws")
+    region = os.environ.get("AWS_REGION") or os.environ.get("AWS_DEFAULT_REGION")
+    if region:   # AWS CLI v1 reads only AWS_DEFAULT_REGION: pass the region explicitly
+        os.environ["AWS_DEFAULT_REGION"] = region
     ing = kjson(a, "get", "ingress", a.ingress)
     ann = ing["metadata"].get("annotations") or {}
     host = ((ing.get("status") or {}).get("loadBalancer") or {}).get("ingress", [{}])[0].get("hostname")
@@ -265,8 +269,8 @@ def clock_sample(a, pod, container, n=7):
 class Clocks:
     """Clock offsets of the nodes that write evidence timestamps (balancer pods, decode pod), measured at the start and
     the end of a check; node times are converted to this host's clock with the start offset. ERROR when a node has no
-    sample, or its error bound plus drift exceeds MAX_CLOCK_UNCERTAINTY seconds."""
-    MAX = 1.0
+    sample, or its uncertainty (error bound plus drift) exceeds MAX seconds (ACCEPTANCE 2027-01-02 04:40Z)."""
+    MAX = 0.25
 
     def __init__(self, a):
         self.a, self.start, self.end = a, {}, {}
@@ -747,7 +751,7 @@ def match_backend(streams, posts, window=2.0):
     return best["assign"], len(best["matched_sets"]) > 1
 
 
-def judge_streams(a, s, w, logdir, th, es, targets, t_action, clocks, dec_node, t_obs_end):
+def judge_streams(a, s, w, logdir, th, es, targets, t_action, clocks, dec_node, t_obs_end, unc):
     """Attributes each long stream to a balancer pod and checks the D-REV-68 span condition for the target pods, with
     the node clocks converted to this host's clock. Returns (record, error or None, condition met, failures)."""
     traces = trace_lines(logdir)
@@ -790,8 +794,10 @@ def judge_streams(a, s, w, logdir, th, es, targets, t_action, clocks, dec_node, 
                       "deletionGracePeriodSeconds": e.get("deletion_grace_s"),
                       "killing_event": min(kill) if kill else None,
                       "watch_first_saw_deletion": e.get("deletion_seen"), "action": t_action, "events": evs[n]}
+        # conservative side: a stream must end at or after max(SIGTERM anchor, draining start) + the clock uncertainty
+        anchors[n]["clock_uncertainty_s"] = u = unc.get(node.get(n), 0.0)
         anchors[n]["gate"] = (None if pr["first_refused"] is None or drain_start is None
-                              else max(pr["first_refused"], drain_start))
+                              else max(pr["first_refused"], drain_start) + u)
     info = {}
     for x in s["long"]:
         tr = traces.get(x["id"], [])
@@ -815,7 +821,7 @@ def judge_streams(a, s, w, logdir, th, es, targets, t_action, clocks, dec_node, 
                         "first_event_before_action": x["t_first_event"] is not None and x["t_first_event"] < t_action,
                         "ok": x["ok"], "t_end": x["t_end"], "gate": gate,
                         "meets": bool(pod in targets and backend is not None and x["ok"] and x["t_first_event"] is not None
-                                      and x["t_first_event"] < t_action and gate is not None and x["t_end"] > gate)})
+                                      and x["t_first_event"] < t_action and gate is not None and x["t_end"] >= gate)})
     rec = {"anchors": anchors, "streams": streams, "decode_posts_host_clock": [(iso(t), src) for t, src in posts],
            "matching_ambiguous": ambiguous}
     err = None
@@ -918,7 +924,8 @@ def run_with_watchers(a, name, targets_fn, action, precheck=None):
     s = tr.summary()
     nodes = sorted({dec_node} | {nd for _, _, nd in bal})
     csum, cprob = clocks.check(nodes)
-    rec, err, met, fails = judge_streams(a, s, w, logdir, th, es, targets, t_action, clocks, dec_node, t_obs_end)
+    unc = {n: v["uncertainty"] for n, v in csum.items()}
+    rec, err, met, fails = judge_streams(a, s, w, logdir, th, es, targets, t_action, clocks, dec_node, t_obs_end, unc)
     procs = [dec.record()] + [p.record() for p in probes] + [p.record() for p in w.follow.values()]
     if not err and (not dec_alive or dec.record()["exited_before_stop"]):
         err = "the decode log follower ended before the end of the check"
