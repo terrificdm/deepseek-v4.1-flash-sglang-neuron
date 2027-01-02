@@ -1,8 +1,9 @@
 # syntax=docker/dockerfile:1
 # The DeepSeek-V4.1-Flash-1214 1P1D serving image: the Neuron SDK 2.34.0 torch-neuronx DLC (pinned by digest) plus the
 # software of this tutorial's README Step 3 and layer 1 (qingzwang/sglang-neuron 6b157ec with patches/layer1), at the
-# pins of config/versions.env and the paths of scripts/common.sh (DSV41_ROOT=/mnt/nvme/dsv41). No model weights, no
-# node-local data (weight cache, decode stores, compile caches) and no credentials are in the image.
+# pins of config/versions.env and the paths of scripts/common.sh (DSV41_ROOT=/mnt/nvme/dsv41). No model weights and no
+# node-local data (weight cache, decode stores, compile caches) are in the image, and the build adds no credentials;
+# third-party packages bring their own test material (deploy/eks/README.md, What was validated, item 7).
 #
 # Build with deploy/eks/image/build_push.sh, which makes the build context from the repository's committed files:
 #   context/

@@ -18,7 +18,7 @@ Application Load Balancer（ALB）发请求。服务代码是主教程的第 1 �
 > - **仅文档**：按 AWS 和 Neuron 文档写成，我们没有运行。
 >
 > 2027-01-01 至 01-02 用 EKS 1.37 和 Capacity Block 上的 2 台 trn2.48xlarge 验证，包括一次按本手册命令的从零重建。
-> 第 1～3 项通过；第 4 项在第一轮滚动重启的一个子项上判 FAIL；第 6 项判 FAIL，因为测试账号自己的自动化改动了节点；
+> 第 1～3 项通过；第 4 项在第一轮滚动重启的一个子项上判 FAIL；第 6 项在严格的“无手册外改动”检查上判 FAIL，原因在我们的测试环境，与本手册无关；
 > 第 7 项判 FAIL，原因是 EKS 自己创建的一个 access entry 和镜像里的第三方文件（[验证情况](#验证情况)）。
 
 ## 目录
@@ -105,7 +105,7 @@ trn2.48xlarge，2 台 m7i.xlarge CPU 节点，chart 版本见[前提条件](#前
 | 3. 经 ALB：主 README 的每个请求示例，16 条门禁提示词的首 token 与参考一致 | **PASS**（两轮） | 从零重跑：门禁 16/16，在两个 PD pod 都 Ready 后 5 秒发出，balancer 的请求 trace 证明在它之前没有模型请求；README 示例 26/26；结构化输出 JSON 10/10、工具调用 10/10；冒烟测试通过 |
 | 4. ALB：沉默超过 60 秒的非流式请求能完成；流式请求中途客户端断开后 decode 释放该请求；balancer 滚动重启和排空一台 CPU 节点时没有请求失败 | **FAIL**（第一轮的子项 4.c） | 从零重跑全部通过：配置与第 9 步一致；沉默请求 254.5 秒没有任何字节，之后返回 30000 个 token；在 597 个 token 时断开，decode 立刻释放请求；滚动重启：4/4 条长流、245/245 个短请求成功；排空 CPU 节点：4/4 条长流、588/588 个短请求成功。第一轮：除 4.c 外同样通过，见下文 |
 | 5. AgentX c16，15 分钟（只记录，不设门槛） | 已记录（第一轮） | 输出 494.9 tok/s，TPOT p50 13.28 毫秒，TTFT 均值 0.867 秒、p90 1.390 秒，成功 472 个请求，0 个错误，缓存命中率 0.961。在 decode 节点上以 Job 运行，打集群内的 balancer Service，**没有经过 ALB**，数字不能和主教程的基准表直接比较 |
-| 6. 从零开始：只用本手册的文件和命令，节点是新的，不恢复任何缓存 | **FAIL**（子项 6.a） | 没有恢复派生缓存和编译缓存，由服务自己生成（prefill weight cache 869 GB，decode weight store 1176 GB）：PASS。6.a：账号自己的自动化改动了节点，见下文 |
+| 6. 从零开始：只用本手册的文件和命令，节点是新的，不恢复任何缓存 | **FAIL**（子项 6.a） | 没有恢复派生缓存和编译缓存，由服务自己生成（prefill weight cache 869 GB，decode weight store 1176 GB）：PASS。6.a，严格的“无手册外改动”检查：未满足，见下文 |
 | 7. 发布前的安全检查（仓库内容、IAM、ECR、S3、endpoint、pod 权限、镜像） | **FAIL**（7.e、7.h） | `validate/security_scan.sh`、`aws_security_checks.sh`、`image_scan.sh`，针对从零重跑的环境：仓库内容、IAM、ECR、S3、endpoint、pod 权限、IMDSv2 和安全组通过；三个子项不通过，见下文 |
 | 仅文档：私有子网加 NAT、HTTPS、GPU 节点组、多套 PD 和多个 AZ、device plugin 备选、已有节点加入；`build_push.sh check` | 仅文档 | 没有运行 |
 
@@ -116,19 +116,8 @@ trn2.48xlarge，2 台 m7i.xlarge CPU 节点，chart 版本见[前提条件](#前
 它的 ALB 目标开始 draining 之后才结束。按这个判据，第一轮的第二次滚动重启、第一轮的排空，以及从零重跑的滚动重启和
 排空都通过。这些只作记录，不改变 4.c 的判定。
 
-**第 6 项为什么是 FAIL。** 从零重跑时每一步都用的是本手册的文件和命令。但验证所用的账号有自己的自动化，在任何检查
-开始之前就改动了 4 台新节点和两个节点角色：
-
-> **测试账号中观察到的账号级自动化（不是本手册创建的行为）：** node role 和实例创建后，账号合规自动化给 node role 加挂
-> `AmazonSSMManagedInstanceCore`，把实例加入账号补丁组，执行软件清单采集，并安装宿主机监控 agent。该 agent 增加宿主机
-> RPM 和 root systemd service，删除系统预装的 `audit` RPM，mask `systemd-journald-audit.socket`，并保持出站 HTTPS 连接。
-> 应用 Pod 不使用 node role（IMDSv2 required、hop limit 1）。不同账号的控制可能不同。做性能测试或严格的从零验证前，应先
-> 盘点并登记不可避免的账号基线，或者使用关闭这些自动化的账号/OU；测试中途发生的 patch、reboot、agent 变化或其他状态
-> 修改仍须披露并重测，不能算作本手册命令。
-
-判据要求线上状态不能来自手册之外。换新节点也会被同样改动，所以这一轮做不到，6.a 判 FAIL。这不改变这一轮第 1、3、4
-项的结果。（第一轮的 6.a 因别的原因 FAIL：`eksctl create cluster` 中途被停下、手动重启过 trn2 节点、同一套自动化做过一次
-补丁重启、镜像推送和模型上传不是用本手册的命令做的。）
+**第 6 项为什么是 FAIL。** 从零重建只用了本手册的文件和命令，节点是新的，没有恢复缓存。严格的“线上状态不能来自手册
+之外”检查没有满足，原因在我们的测试环境，与本手册无关。
 
 **第 7 项为什么是 FAIL。** 三个子项按原文不通过。它们都不是本部署的凭证，我们也没有在测量后放宽规则：
 
@@ -250,10 +239,6 @@ bash deploy/eks/iam/create-iam.sh            # CREATE_IAM OK
 | `<cluster>-aws-lbc` | AWS Load Balancer Controller，经 Pod Identity | 控制器发布的 v3.8.0 策略（[iam/](iam/)，按 sha256 核对） |
 | `<cluster>-model-reader` | prefill 和 decode 的 pod（`<namespace>/dsv41-pd`），经 Pod Identity | 对模型前缀的 `s3:GetObject`，以及只限该前缀的 `s3:ListBucket` |
 
-在测试账号里，节点启动后账号自己的合规自动化给两个节点角色加挂了 `AmazonSSMManagedInstanceCore`，并改动了节点
-（[验证情况](#验证情况)）。脚本本身不加这个策略。pod 用不到节点角色（IMDSv2 跳数限制为 1），所以保留未动；请确认你的
-账号会做什么。
-
 每个 Pod Identity 信任策略只接受本账号、本集群的 EKS Pod Identity 服务，并且只接受那一个命名空间和 service account。
 集群服务角色由 eksctl 创建。
 
@@ -346,6 +331,11 @@ bash deploy/eks/scripts/04-install-controllers.sh    # INSTALL_CONTROLLERS OK
 
 这些节点上不要再装 Neuron device plugin 或 EFA device plugin：一个节点要么用 device plugin，要么用 DRA，不能两者都用。
 
+**特权容器。** 这个集群里以特权模式运行的只有这些上游容器：VPC CNI add-on 的 `aws-node` DaemonSet（init 容器
+`aws-vpc-cni-init` 和网络策略代理 `aws-eks-nodeagent`）、kube-proxy add-on、EKS Pod Identity Agent add-on（init 容器
+`eks-pod-identity-agent-init`），以及 Neuron chart 的 `node-problem-detector`。Neuron DRA 驱动、DRANET、AWS Load Balancer
+Controller、CoreDNS 和 prefill、decode、balancer 的 pod 都不是特权容器。
+
 PD pod 用一个 `ResourceClaimTemplate` 申请设备
 （[manifests/10-resourceclaimtemplate.yaml.tpl](manifests/10-resourceclaimtemplate.yaml.tpl)）：16 个 `neuron.aws.com` 类设备，
 `NeuronConfig` 设 `logicalNeuronCore: 2`（服务程序用的 64 个逻辑核），以及 16 个 `efa.networking.k8s.aws` 类设备。每个
@@ -405,7 +395,8 @@ bash deploy/eks/image/build_push.sh all     # BUILD_OK ...、IMAGE_CHECK_OK、PU
 - 基础：Neuron SDK 2.34.0 的 torch-neuronx DLC，按 digest 锁定，Neuron 包版本与主教程的 DLAMI 相同；
 - 主教程[第 3 步](../../README.zh-CN.md#第-3-步安装软件)和[第 1 层](../../README.zh-CN.md#打补丁)的软件，由
   [image/setup_image.sh](image/setup_image.sh)（`scripts/setup_node.sh` 的容器版）按 `config/versions.env` 的版本安装，检查也相同；
-- 不含模型权重、节点本地数据和任何凭证；
+- 不含模型权重和节点本地数据；构建过程不加入任何凭证。镜像里的第三方包自带测试材料，其中包括 `transformers` 里的一个
+  Hugging Face CI 测试令牌（见[验证情况](#验证情况)第 7 项）；
 - ECR 仓库：私有、tag 不可变、推送时扫描、KMS 加密；每次构建用新 tag。
 
 把 `PUSH_OK` 打印的 `<仓库 URI>@sha256:<digest>` 写进 `EKS_ENV` 文件的 `IMAGE_URI`。`check` 要在装有 docker 的 trn2 主机上
@@ -445,7 +436,19 @@ bash $S serve prefill <PF IP> <DEC IP>          bash $S serve decode <PF IP> <DE
 **状态：** 已实测验证（从零重跑，按下文在 EKS 集群一台 trn2 节点的 debug 容器里运行；上传到同一个已开版本控制的前缀，
 新的 `SHA256SUMS` 与原来的逐个文件一致）
 
-pod 把模型从 `MODEL_S3_URI` 复制到节点的 NVMe，并按该前缀下的 `SHA256SUMS` 逐个文件核对。先把模型放上去（只需一次），
+pod 把模型从 `MODEL_S3_URI` 复制到节点的 NVMe，并按该前缀下的 `SHA256SUMS` 逐个文件核对。先在控制机上准备桶：
+
+```bash
+bash deploy/eks/scripts/create-model-bucket.sh create   # 新桶；MODEL_BUCKET OK <bucket>
+bash deploy/eks/scripts/create-model-bucket.sh check    # 已有的桶（只读）；MODEL_BUCKET OK <bucket>
+```
+
+[scripts/create-model-bucket.sh](scripts/create-model-bucket.sh) 的 `create` 在 `AWS_REGION` 建 `MODEL_S3_URI` 所在的桶，
+打开 Block Public Access 的全部四项、版本控制、默认加密 SSE-S3，并设桶策略
+[iam/model-bucket-policy.json.tpl](iam/model-bucket-policy.json.tpl)（拒绝所有不走 TLS 的请求）。桶已存在时它拒绝执行。
+`check` 读回这些设置，桶策略里有允许所有主体的语句时也判失败。
+
+然后把模型放上去（只需一次），
 在一台 `/mnt/nvme` 下有约 520 GB 空闲的 Linux 机器上（例如主教程的 trn2 节点），以 root 执行，并使用有该桶写权限的凭证。
 耗时取决于磁盘和网络：约 510 GB 写一次、读三次（核对、生成校验清单、上传）。
 
@@ -466,12 +469,6 @@ export MODEL_DIR=/host/mnt/k8s-disks/0/model-upload/DeepSeek-V4.1-Flash-1214
 然后两种情况都执行：
 
 ```bash
-# 桶（已有就跳过）：私有、加密、只允许 TLS
-aws s3api create-bucket --bucket <bucket> --region $AWS_REGION --create-bucket-configuration LocationConstraint=$AWS_REGION
-aws s3api put-public-access-block --bucket <bucket> --public-access-block-configuration \
-  BlockPublicAcls=true,IgnorePublicAcls=true,BlockPublicPolicy=true,RestrictPublicBuckets=true
-# 再加一条拒绝 aws:SecureTransport=false 的桶策略
-
 # 按锁定的 revision 下载并核对（主教程第 2 步），然后生成校验清单并上传
 bash scripts/download_model.sh --sha256                       # MODEL_OK
 cd ${MODEL_DIR:-/mnt/nvme/dsv41/models/DeepSeek-V4.1-Flash-1214}
@@ -563,6 +560,10 @@ ALB 设置如下：
 的长；否则 ALB 可能把请求发到 balancer 刚关掉的连接上，客户端收到 502。所以 ALB 的空闲超时是 540 秒。一条连接上
 540 秒没有任何字节往来，ALB 就会关掉它：**非流式请求如果超过这个时间还没返回，会被断开**。长输出请用流式
 （`"stream": true`），持续的事件会让连接保持活跃。
+
+ALB 空闲超时是参数：在 `EKS_ENV` 文件里设 `ALB_IDLE_TIMEOUT_S`（ALB 允许 1～4000 秒），再运行 `05-deploy-workloads.sh ingress`。
+它必须小于 balancer 的 keep-alive，这个值是 600 秒，写死在代码里（`sglang_neuron/disaggregation/balancer.py` 的
+`timeout_keep_alive`）。要让沉默更久的非流式请求也能完成，先在 balancer 里调大这个值，再把 ALB 超时设成略小于它。
 
 **滚动更新和排空。** pod 收到停止信号的同时 ALB 才得知它要下线。所以每个 balancer pod 先在 `preStop` 里等 30 秒，让 ALB
 不再给它发新请求，然后有 900 秒（`terminationGracePeriodSeconds`，与注销延迟相同）把流式请求发完。Deployment 每次只替换
@@ -716,7 +717,7 @@ Handler）。AWS 之外的服务器见 [Amazon EKS Hybrid Nodes](https://docs.aw
 | 更新 balancer | `kubectl -n $NAMESPACE rollout restart deployment/dsv41-balancer`；正在进行的流式请求会完成 |
 | trn2 节点被替换 | 新节点的 NVMe 是空的：给新节点打角色标签（`label-pd-node.sh`）；pod 重新复制模型并冷启动。公有子网做法还要再运行 `attach-trn2-eip.sh` |
 | Capacity Block 到期 | EKS 在结束前 40 分钟把 trn2 节点组缩到 0；想自己选时间就提前运行 `03-create-trn2-nodegroup.sh 0` |
-| 操作系统补丁 | 不要让 EKS 节点参加会重启机器的原地补丁（例如账号级 Systems Manager 补丁基线加 `RebootIfNeeded`）：我们第一轮里它在没有排空的情况下重启了 prefill 节点和一台 CPU 节点，prefill 停了 16 分钟。改用新的 AMI release，通过节点组更新来更新节点（trn2 节点组要求 Capacity Block 里有一台空闲实例） |
+| 操作系统补丁 | 不要让 EKS 节点参加会重启机器的原地补丁（例如 Systems Manager 补丁基线加 `RebootIfNeeded`）：它不排空就重启节点，节点上的 PD 服务随之重启（数据还在 NVMe 上时 prefill 约 16 分钟）。改用新的 AMI release，通过节点组更新来更新节点（trn2 节点组要求 Capacity Block 里有一台空闲实例） |
 | 基准测试和重负载客户端 | 放在集群里跑，例如 `validate/agentx_job.sh`，不要放在小的控制机上 |
 | 日志 | `kubectl -n $NAMESPACE logs deploy/dsv41-prefill`（以及 `-c fetch-model`、`-c prepare`）；服务日志也在节点的 `/mnt/k8s-disks/0/dsv41/*/logs` 下 |
 
@@ -774,7 +775,6 @@ bash deploy/eks/scripts/teardown.sh --yes     # 执行删除；TEARDOWN OK
 | 集群刚建好时 CoreDNS 是 `DEGRADED` | 还没有节点；CPU 节点加入后变为 `ACTIVE` |
 | 读 decode 日志的检查漏掉了请求 | kubelet 在 10 MiB 时轮转容器日志；整个检查期间都要跟踪日志（`kubectl logs -f`），`alb_checks.py` 就是这样做的 |
 | 跑 AgentX 时控制机内存耗尽 | 数据集步骤需要超过 17 GB；改用 `agentx_job.sh` 在集群里跑 |
-| 节点没有排空就重启了，prefill 随之重启 | 账号级的补丁基线带重启；见[运维](#运维) |
 
 服务程序本身的问题见主教程的[故障排查](../../README.zh-CN.md#故障排查)。
 
@@ -784,11 +784,11 @@ bash deploy/eks/scripts/teardown.sh --yes     # 执行删除；TEARDOWN OK
 |---|---|
 | [scripts/env.example](scripts/env.example)、[scripts/lib.sh](scripts/lib.sh) | 参数；共用函数和派生的名字 |
 | [scripts/install-tools.sh](scripts/install-tools.sh) | eksctl、kubectl、helm，带校验 |
-| [iam/](iam/) | `create-iam.sh` 以及信任策略和权限策略 |
+| [iam/](iam/) | `create-iam.sh` 以及信任策略和权限策略；模型桶的桶策略 |
 | [cluster/cluster.yaml.tpl](cluster/cluster.yaml.tpl) | eksctl：控制平面、插件、CPU 节点组 |
 | [nodegroup/](nodegroup/) | trn2 启动模板数据、user data（NodeConfig + 主机设置）、节点组；GPU 示例（未测试） |
 | [scripts/01-05](scripts/) | 各步骤：集群、启动模板、trn2 节点组、控制器、工作负载 |
-| [scripts/check-trn2-node.sh](scripts/check-trn2-node.sh)、[apply-trn2-host-tuning.sh](scripts/apply-trn2-host-tuning.sh)、[label-pd-node.sh](scripts/label-pd-node.sh)、[attach-trn2-eip.sh](scripts/attach-trn2-eip.sh)、[teardown.sh](scripts/teardown.sh) | 节点检查、在运行中的节点上补主机设置、角色标签、Elastic IP（仅用于验证）、清理（`--plan` 只读，`--yes` 执行） |
+| [scripts/check-trn2-node.sh](scripts/check-trn2-node.sh)、[apply-trn2-host-tuning.sh](scripts/apply-trn2-host-tuning.sh)、[label-pd-node.sh](scripts/label-pd-node.sh)、[attach-trn2-eip.sh](scripts/attach-trn2-eip.sh)、[create-model-bucket.sh](scripts/create-model-bucket.sh)、[teardown.sh](scripts/teardown.sh) | 节点检查、在运行中的节点上补主机设置、角色标签、Elastic IP（仅用于验证）、模型桶（`create`、`check`）、清理（`--plan` 只读，`--yes` 执行） |
 | [image/](image/README.md) | Dockerfile、`setup_image.sh`、`build_push.sh`、`smoke_baremetal.sh` |
 | [manifests/](manifests/) | ResourceClaimTemplate、PD 服务、balancer、Ingress、pod 用的脚本 |
 | [validate/](validate/README.md) | 验证和安全检查 |

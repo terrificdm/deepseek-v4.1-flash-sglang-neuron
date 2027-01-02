@@ -2,8 +2,9 @@
 
 The container image for the prefill, decode and balancer pods. It holds the software of the tutorial's
 [Step 3](../../../README.md#step-3-install-the-software) and [layer 1](../../../README.md#apply-the-patches) on top of
-the Neuron SDK 2.34.0 torch-neuronx Deep Learning Container (DLC). It holds no model weights, no node-local data and no
-credentials.
+the Neuron SDK 2.34.0 torch-neuronx Deep Learning Container (DLC). It holds no model weights and no node-local data,
+and the build adds no credentials. Third-party packages in it bring their own test material, including a Hugging Face
+CI test token in `transformers` (item 7 in [What was validated](../README.md#what-was-validated)).
 
 | File | What it does |
 |---|---|
