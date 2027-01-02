@@ -9,7 +9,7 @@ request, `session` = the request's x-correlation-id), the Ready condition (lastT
 decode pods, and the gate requests of gate_first.py. Run it after the last request of the run, while the followers
 still run. Checks:
   - every follower started before the earlier of the two Ready times and is still running (else ERROR: the trace
-    is incomplete);
+    is incomplete); a follower's reconnects (a dropped stream resumed from its last saved line) are recorded;
   - each of the 16 gate correlation ids appears exactly once in the trace (else ERROR);
   - no other model request (any traced endpoint) was received between the later Ready time (minus 1 s, the
     resolution of lastTransitionTime) and the first gate request (else FAILED).
@@ -84,7 +84,9 @@ def main():
             os.kill(int(pid), 0)
         except OSError:
             alive = False
-        followers.append({"pod": pod, "pid": int(pid), "start": t0, "running": alive})
+        rp = os.path.join(a.trace_dir, f"{pod}.reconnects")
+        reconnects = open(rp).read().splitlines() if os.path.exists(rp) else []
+        followers.append({"pod": pod, "pid": int(pid), "start": t0, "running": alive, "reconnects": reconnects})
     rec["followers"] = followers
     if not followers:
         return end("ERROR", "no followers")
@@ -102,7 +104,11 @@ def main():
     lines = []
     for path in sorted(glob.glob(os.path.join(a.trace_dir, "*.log"))):
         pod = os.path.basename(path)[:-4]
+        seen_raw = set()   # a reconnect resumes at the last saved line, which is then saved twice
         for raw in open(path, errors="replace"):
+            if raw in seen_raw:
+                continue
+            seen_raw.add(raw)
             stamp, _, body = raw.partition(" ")
             if not body.startswith("{"):
                 continue
