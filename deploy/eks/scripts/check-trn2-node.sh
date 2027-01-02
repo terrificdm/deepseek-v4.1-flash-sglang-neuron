@@ -33,7 +33,8 @@ dra_counts
 while { [ "$NEU" != "$EXPECT_NEURON" ] || [ "$EFA" != "$EXPECT_EFA" ]; } && [ "$(date +%s)" -lt "$end" ]; do sleep 10; dra_counts; done
 chk "Neuron DRA devices (neuron.aws.com)" "$NEU" "$EXPECT_NEURON"
 chk "EFA DRA devices (dra.net, EFA)" "$EFA" "$EXPECT_EFA"
-# host side
+# host side (a debug pod; retried, because the first one on a new node can fail while its image is pulled)
+for try in 1 2 3; do
 OUT=$(kubectl debug "node/$N" --profile=general --image="${DEBUG_IMAGE:-public.ecr.aws/amazonlinux/amazonlinux:2023}" --attach=true --quiet -- \
   chroot /host /bin/bash -c 'echo "raid=$(grep -c -E "^md[0-9]+ : active raid0" /proc/mdstat)"; \
     echo "mount=$(findmnt -n -o SOURCE,FSTYPE,SIZE /mnt/k8s-disks/0 | tr " " "_")"; \
@@ -43,8 +44,11 @@ OUT=$(kubectl debug "node/$N" --profile=general --image="${DEBUG_IMAGE:-public.e
     echo "deep_cstates_enabled_cpu0=$n"; \
     echo "tuning=$(systemctl is-active dsv41-node-tuning.service)"' 2>&1) || true
 kubectl get pods -o name 2>/dev/null | grep "^pod/node-debugger-$N" | xargs -r kubectl delete --wait=false > /dev/null 2>&1 || true
+grep -q '^tuning=' <<<"$OUT" && break
+echo "  host check attempt $try gave no result: $(tail -1 <<<"$OUT")"; sleep 10
+done
 H() { grep -o "^$1=.*" <<<"$OUT" | head -1 | cut -d= -f2-; }
-echo "$OUT" | grep -E '^[a-z_0-9]+=' | sed 's/^/    host: /'
+echo "$OUT" | grep -E '^[a-z_0-9]+=' | sed 's/^/    host: /' || true
 chk "RAID0 array (/proc/mdstat)" "$(H raid)" 1
 chk "/mnt/k8s-disks/0 on /dev/md*" "$(H mount | grep -c '^/dev/md')" 1
 chk "data dir /mnt/k8s-disks/0/dsv41" "$(H datadir)" yes
