@@ -14,7 +14,9 @@
 # they carry the tags the deploy/eks scripts set when they create them (project=dsv41-eks; IAM also
 # eks-cluster=<cluster>); a same-named resource without them is left alone and reported as NOT OWNED.
 # The cluster and its node groups must carry the tags and settings 01 and 03 create them with, and the cluster may have
-# no other node group; otherwise the run stops with TEARDOWN REFUSED before it deletes anything.
+# no other node group; otherwise the run stops with TEARDOWN REFUSED before it deletes anything. Only a "not found"
+# answer counts as absent: any other error of describe-cluster, list-nodegroups or describe-nodegroup (access denied,
+# throttling) stops the run before it deletes anything.
 # --plan is read-only: it prints what would be deleted and what is kept. --yes deletes, then checks that the kept
 # resources are still there. kubectl must point at this cluster (checked). Ends with TEARDOWN OK or TEARDOWN PLAN OK.
 source "$(dirname "$0")/lib.sh"
@@ -43,21 +45,23 @@ not_owned() { echo "  NOT OWNED, left alone: $* (no deploy/eks ownership tags)";
 
 log "teardown of cluster $CLUSTER_NAME in $AWS_REGION ($($PLAN && echo plan, read-only || echo deleting))"
 kept || die "a resource teardown keeps is missing before the start: check EKS_ENV"
-CLUSTER_UP=false
-if EP=$($AWS eks describe-cluster --name "$CLUSTER_NAME" --query cluster.endpoint --output text 2>/dev/null); then
-  CLUSTER_UP=true
-  [ "$(kubectl config view --minify -o jsonpath='{.clusters[0].cluster.server}' 2>/dev/null)" = "$EP" ] \
-    || die "kubectl does not point at $CLUSTER_NAME: aws eks update-kubeconfig --region $AWS_REGION --name $CLUSTER_NAME"
-fi
 # ownership, before anything is deleted: eksctl delete cluster deletes every node group of the cluster, so the cluster
 # and each of its node groups must be this deployment's (lib.sh cluster_guard/nodegroup_guard); otherwise the run stops
-# with TEARDOWN REFUSED and deletes nothing (the namespace, the node groups and the cluster go only with the cluster)
-if $CLUSTER_UP; then
-  cluster_guard TEARDOWN || die "cluster $CLUSTER_NAME disappeared during the check"
-  for ng in $($AWS eks list-nodegroups --cluster-name "$CLUSTER_NAME" --query nodegroups --output text); do
+# with TEARDOWN REFUSED and deletes nothing (the namespace, the node groups and the cluster go only with the cluster).
+# cluster_guard returns 1 only on ResourceNotFoundException and stops on any other describe error.
+CLUSTER_UP=false TRN2_NG_UP=false
+if cluster_guard TEARDOWN; then
+  CLUSTER_UP=true
+  EP=$($AWS eks describe-cluster --name "$CLUSTER_NAME" --query cluster.endpoint --output text) \
+    || die "TEARDOWN: cannot read the endpoint of cluster $CLUSTER_NAME: nothing was deleted"
+  [ "$(kubectl config view --minify -o jsonpath='{.clusters[0].cluster.server}' 2>/dev/null)" = "$EP" ] \
+    || die "kubectl does not point at $CLUSTER_NAME: aws eks update-kubeconfig --region $AWS_REGION --name $CLUSTER_NAME"
+  NG_LIST=$($AWS eks list-nodegroups --cluster-name "$CLUSTER_NAME" --query nodegroups --output text) \
+    || die "TEARDOWN: cannot list the node groups of $CLUSTER_NAME: nothing was deleted"
+  for ng in $NG_LIST; do
     case $ng in
       "$CPU_NODEGROUP") nodegroup_guard TEARDOWN "$ng" cpu || true ;;
-      "$TRN2_NODEGROUP") nodegroup_guard TEARDOWN "$ng" trn2 || true ;;
+      "$TRN2_NODEGROUP") if nodegroup_guard TEARDOWN "$ng" trn2; then TRN2_NG_UP=true; fi ;;
       *) echo "  REFUSED: node group $ng is not one of this deployment's ($CPU_NODEGROUP, $TRN2_NODEGROUP): deleting the cluster would delete it"
          die "TEARDOWN REFUSED: nothing was deleted" ;;
     esac
@@ -72,17 +76,22 @@ if $CLUSTER_UP; then
 fi
 
 # 2. trn2 node group, launch template, EFA security group
-if NGS=$($AWS eks describe-nodegroup --cluster-name "$CLUSTER_NAME" --nodegroup-name "$TRN2_NODEGROUP" --query nodegroup.status --output text 2> /dev/null); then
+if $TRN2_NG_UP; then
+  NGS=$($AWS eks describe-nodegroup --cluster-name "$CLUSTER_NAME" --nodegroup-name "$TRN2_NODEGROUP" --query nodegroup.status --output text) \
+    || die "TEARDOWN: cannot describe node group $TRN2_NODEGROUP"
   log "2. node group $TRN2_NODEGROUP (its trn2 instances terminate)"
   [ "$NGS" = DELETING ] || run $AWS eks delete-nodegroup --cluster-name "$CLUSTER_NAME" --nodegroup-name "$TRN2_NODEGROUP" --query nodegroup.status --output text
   # trn2 instances can take longer to terminate than the CLI waiter allows (20 minutes): wait up to 60 minutes
   if $PLAN; then echo "  would wait until the node group is gone (up to 60 min)"
   else
-    end=$(( $(date +%s) + 3600 ))
-    while $AWS eks describe-nodegroup --cluster-name "$CLUSTER_NAME" --nodegroup-name "$TRN2_NODEGROUP" > /dev/null 2>&1; do
+    end=$(( $(date +%s) + 3600 )) t=$(mktemp)
+    # gone only on ResourceNotFoundException; any other error (throttling) is retried
+    while $AWS eks describe-nodegroup --cluster-name "$CLUSTER_NAME" --nodegroup-name "$TRN2_NODEGROUP" > /dev/null 2> "$t" \
+          || ! grep -q ResourceNotFoundException "$t"; do
       [ "$(date +%s)" -lt "$end" ] || die "node group $TRN2_NODEGROUP still exists after 60 min"
       sleep 30
     done
+    rm -f "$t"
     log "node group $TRN2_NODEGROUP deleted"
   fi
 fi

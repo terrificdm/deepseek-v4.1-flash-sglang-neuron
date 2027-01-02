@@ -9,10 +9,13 @@
 #          in the serving venv (setup_image.sh check; the build itself has no device). Prints IMAGE_CHECK_OK.
 #   repo   (AWS CLI only) creates the ECR repository if it does not exist: private, immutable tags, scan on push, KMS
 #          encryption with the AWS managed key. An existing repository must have these controls and no repository
-#          policy statement that allows everyone or another account; otherwise it stops with REPO REFUSED and
-#          changes nothing (fix the repository or use another ECR_REPOSITORY).
+#          policy statement that allows everyone, another account, or an AWS service without an aws:SourceAccount or
+#          aws:SourceArn condition; otherwise it stops with REPO REFUSED and changes nothing (fix the repository or
+#          use another ECR_REPOSITORY).
 #   push   runs the same repository check first, then logs docker in to the registry (skipped with SKIP_LOGIN=1),
-#          tags $LOCAL_IMAGE and pushes it. Prints PUSH_OK <repository URI>:<tag> <digest>.
+#          tags $LOCAL_IMAGE and pushes it. Prints PUSH_OK <repository URI>:<tag> <digest>. Because of the check,
+#          the push host needs ecr:DescribeRepositories and ecr:GetRepositoryPolicy on the repository, and
+#          sts:GetCallerIdentity unless AWS_ACCOUNT_ID is set, also with SKIP_LOGIN=1.
 #   scan   (AWS CLI only) waits for the scan on push of the pushed image and prints its finding counts. docker
 #          pushes an OCI image index (the image and buildx's provenance attestation); ECR scans the image manifest
 #          in it, so the scan is looked up by that manifest's digest.
@@ -26,7 +29,8 @@
 #   BASE_IMAGE       the DLC by digest (default: the Dockerfile's, Neuron SDK 2.34.0 torch-neuronx)
 #   LOCAL_IMAGE      local name (default dsv41-sglang-neuron:$IMAGE_TAG)
 #   SKIP_LOGIN=1     push without docker login (docker is already logged in to the registry, for example with
-#                    `aws ecr get-login-password` run on another host and piped to `docker login --password-stdin`)
+#                    `aws ecr get-login-password` run on another host and piped to `docker login --password-stdin`).
+#                    The repository check still runs: the AWS CLI on this host needs the read rights named under push
 # IAM for the AWS steps: ecr:CreateRepository, ecr:DescribeRepositories, ecr:GetRepositoryPolicy,
 # ecr:GetAuthorizationToken, the layer and image
 # upload actions (ecr:BatchCheckLayerAvailability, ecr:InitiateLayerUpload, ecr:UploadLayerPart,
@@ -73,10 +77,14 @@ check() {
 
 repo_guard() {  # the repository exists, in this account, with the controls repo creates and no public or cross-account policy
   local r pol err acct problems
-  acct=${AWS_ACCOUNT_ID:-$(aws sts get-caller-identity --query Account --output text)}
-  r=$(aws ecr describe-repositories --region "$AWS_REGION" --repository-names "$ECR_REPOSITORY" --query 'repositories[0]' --output json) \
-    || die "no ECR repository $ECR_REPOSITORY in $AWS_REGION: run build_push.sh repo first"
+  acct=${AWS_ACCOUNT_ID:-$(aws sts get-caller-identity --query Account --output text)} \
+    || die "cannot read the account ID: set AWS_ACCOUNT_ID or allow sts:GetCallerIdentity"
   err=$(mktemp)
+  if ! r=$(aws ecr describe-repositories --region "$AWS_REGION" --repository-names "$ECR_REPOSITORY" --query 'repositories[0]' --output json 2> "$err"); then
+    if grep -q RepositoryNotFoundException "$err"; then rm -f "$err"; die "no ECR repository $ECR_REPOSITORY in $AWS_REGION: run build_push.sh repo first"; fi
+    cat "$err" >&2; rm -f "$err"
+    die "cannot describe the ECR repository $ECR_REPOSITORY (the repository check needs ecr:DescribeRepositories and ecr:GetRepositoryPolicy)"
+  fi
   if pol=$(aws ecr get-repository-policy --region "$AWS_REGION" --repository-name "$ECR_REPOSITORY" --query policyText --output text 2> "$err"); then :
   elif grep -q RepositoryPolicyNotFoundException "$err"; then pol='{"Statement": []}'
   else cat "$err" >&2; rm -f "$err"; die "cannot read the repository policy of $ECR_REPOSITORY"; fi
@@ -92,7 +100,11 @@ repo_guard() {  # the repository exists, in this account, with the controls repo
       elif .Principal == "*" then "a policy statement allows Principal *"
       else ((.Principal.AWS // []) | if type == "array" then .[] else . end
             | select(. == "*" or (test("^[0-9]{12}$") and . != $a) or (startswith("arn:") and (split(":")[4] != $a)))
-            | "a policy statement allows \(if . == "*" then "AWS *" else "another account" end)")
+            | "a policy statement allows \(if . == "*" then "AWS *" else "another account" end)"),
+           (if (.Principal.Service // null) != null
+               and ([(.Condition // {})[] | keys[] | ascii_downcase] | any(. == "aws:sourceaccount" or . == "aws:sourcearn") | not)
+            then "a policy statement allows an AWS service without an aws:SourceAccount or aws:SourceArn condition"
+            else empty end)
       end)') || die "cannot read the settings of $ECR_REPOSITORY"
   if [ -n "$problems" ]; then
     sed "s/^/  REFUSED: ECR repository $ECR_REPOSITORY: /" <<<"$problems"
@@ -102,10 +114,16 @@ repo_guard() {  # the repository exists, in this account, with the controls repo
 
 repo() {
   : "${AWS_REGION:?set AWS_REGION}"
-  if aws ecr describe-repositories --region "$AWS_REGION" --repository-names "$ECR_REPOSITORY" > /dev/null 2>&1; then
+  local err
+  err=$(mktemp)
+  if aws ecr describe-repositories --region "$AWS_REGION" --repository-names "$ECR_REPOSITORY" > /dev/null 2> "$err"; then
+    rm -f "$err"
     repo_guard
     echo "REPO_OK $ECR_REPOSITORY exists (immutable tags, scan on push, KMS, no public or cross-account policy)"
+  elif ! grep -q RepositoryNotFoundException "$err"; then   # access denied, throttling: not "does not exist"
+    cat "$err" >&2; rm -f "$err"; die "cannot describe the ECR repository $ECR_REPOSITORY: nothing was created"
   else
+    rm -f "$err"
     log "creating the ECR repository $ECR_REPOSITORY"
     aws ecr create-repository --region "$AWS_REGION" --repository-name "$ECR_REPOSITORY" \
       --image-tag-mutability IMMUTABLE --image-scanning-configuration scanOnPush=true \

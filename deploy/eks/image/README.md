@@ -51,11 +51,14 @@ bash deploy/eks/image/build_push.sh all        # build, check, repo, push, scan
   about 21 GB.
 - The ECR repository is private, with immutable tags, scan on push (basic scanning) and KMS encryption. Each build
   therefore needs a new `IMAGE_TAG`. `repo` and `push` stop (`REPO REFUSED`) on an existing repository without these
-  settings, in another account, or with a policy that allows everyone or another account.
+  settings, in another account, or with a policy that allows everyone, another account, or an AWS service without an
+  `aws:SourceAccount` or `aws:SourceArn` condition.
 - The steps can run on different hosts with the same `IMAGE_TAG`. For example, run `repo` and `scan` where the AWS CLI
   has ECR rights. On the docker host, run `build`, `check`, then `push` with `SKIP_LOGIN=1` after
   `aws ecr get-login-password ... | docker login --username AWS --password-stdin <registry>`, and run
-  `docker logout <registry>` afterwards.
+  `docker logout <registry>` afterwards. `push` checks the repository first, so the AWS CLI on the docker host needs
+  `ecr:DescribeRepositories` and `ecr:GetRepositoryPolicy` on the repository, and `sts:GetCallerIdentity` unless
+  `AWS_ACCOUNT_ID` is set.
 - Pin the pods to the digest that `push` prints (`<repository URI>@sha256:...`). The push writes an OCI image index,
   made of the image and buildx's provenance attestation. `scan` reports the findings of the image manifest inside it.
 
