@@ -52,7 +52,9 @@ LBC_UPSTREAM = ("https://raw.githubusercontent.com/kubernetes-sigs/aws-load-bala
 
 
 # read-only calls: only these transient errors are retried (bounded exponential backoff); a call that returns a
-# configuration is never retried. Every attempt is logged to raw/calls.jsonl. Still failing: AWS_SECURITY_ERROR.
+# configuration is never retried. NotFound is not retried: item 7 runs on resources created long before, so the
+# short NotFound after a creation does not apply. Every attempt is logged to raw/calls.jsonl (GitHub GETs included).
+# Still failing: AWS_SECURITY_ERROR.
 TRANSIENT = ("Throttling", "ThrottlingException", "RequestLimitExceeded", "TooManyRequests", "SlowDown",
              "ServiceUnavailable", "InternalError", "InternalFailure", "RequestTimeout", "Read timeout",
              "Connect timeout", "Could not connect", "Connection reset", "connection refused", "i/o timeout",
@@ -111,12 +113,19 @@ def helm(name, *args):
 def fetch(url):
     """Bytes of url, with the same bounded retries (network errors only)."""
     for i in range(1, ATTEMPTS + 1):
+        t0 = time.time()
         try:
-            return urllib.request.urlopen(url, timeout=30).read()
+            body = urllib.request.urlopen(url, timeout=30).read()
+            with open(os.path.join(RAW, "calls.jsonl"), "a") as f:
+                f.write(json.dumps({"label": "GET " + url, "attempt": i, "start": t0,
+                                    "seconds": round(time.time() - t0, 2), "bytes": len(body),
+                                    "sha256": hashlib.sha256(body).hexdigest()}) + "\n")
+            return body
         except (urllib.error.URLError, TimeoutError, ConnectionError) as e:
             code = getattr(e, "code", None)
             with open(os.path.join(RAW, "calls.jsonl"), "a") as f:
-                f.write(json.dumps({"label": "GET " + url, "attempt": i, "error": str(e)[:200]}) + "\n")
+                f.write(json.dumps({"label": "GET " + url, "attempt": i, "start": t0,
+                                    "seconds": round(time.time() - t0, 2), "error": str(e)[:200]}) + "\n")
             if code is not None and code < 500 and code != 429:
                 raise ToolError(f"GET {url}: {e}")
             if i < ATTEMPTS:
@@ -198,16 +207,22 @@ def main():
     ap.add_argument("--pd-caps", default="IPC_LOCK", help="capabilities the guide documents for prefill/decode")
     ap.add_argument("--nodegroups", default=os.environ.get("NODEGROUPS"))
     ap.add_argument("--efa-sg-name", default=os.environ.get("TRN2_SG_NAME"))
+    ap.add_argument("--ingress", default="dsv41", help="the Ingress that creates the ALB")
     ap.add_argument("--allow-lb-service", action="store_true", help="the NLB fallback: allow LoadBalancer Services")
     ap.add_argument("--region", default=os.environ.get("AWS_REGION"))
     ap.add_argument("--addon-versions", default=os.environ.get("EXPECT_ADDON_VERSIONS"),
                     help="the pinned add-on versions: name=version,... (scripts/01-create-cluster.sh)")
     ap.add_argument("--neuron-chart-version", default=os.environ.get("NEURON_HELM_CHART_VERSION"))
     ap.add_argument("--lbc-policy-sha256", help="the sha256 of the upstream policy that iam/create-iam.sh registers")
+    ap.add_argument("--whoami", action="store_true",
+                    help="only print the account ID of the current credentials (used by aws_security_checks.sh)")
     a = ap.parse_args()
     RAW = os.path.join(a.out, "raw")
     os.makedirs(RAW, exist_ok=True)
     try:
+        if a.whoami:
+            print(aws("sts-caller-identity", "sts", "get-caller-identity")["Account"])
+            return 0
         return run(a)
     except ToolError as e:
         write_json(os.path.join(a.out, "aws_security_checks.json"), {"verdict": "ERROR", "error": str(e)})
@@ -217,6 +232,9 @@ def main():
 
 def run(a):
     C, rec = {}, {}
+    if not a.admin_principal:   # the role of the current credentials: an assumed-role session ARN -> the role ARN
+        caller = aws("sts-caller-identity-admin", "sts", "get-caller-identity")["Arn"]
+        a.admin_principal = re.sub(r"^arn:([^:]+):sts::([0-9]+):assumed-role/([^/]+)/.*$", r"arn:\1:iam::\2:role/\3", caller)
 
     # ---- 7.b IAM
     roles = [r for r in (a.roles or "").split(",") if r]
@@ -506,9 +524,39 @@ def run(a):
     rec["record_hop_limit"] = hop
     rec["security_groups_checked"] = [(g["GroupId"], g["GroupName"]) for g in mine]
     rec["security_groups_open"] = open_sg
+    # the ALB's frontend security group (the one the load balancer controller manages for the Ingress): its inbound
+    # rules must be exactly tcp/80 from ADMIN_CIDR, with no other address, prefix list or security group source; the
+    # ALB must carry only that group and the controller's backend group, which has no inbound rule
+    ing = kubectl("ingress", "-n", a.namespace, "get", "ingress", a.ingress)
+    host = ((ing.get("status", {}).get("loadBalancer", {}).get("ingress") or [{}])[0]).get("hostname")
+    lbs = aws("elbv2-lbs", "elbv2", "describe-load-balancers")["LoadBalancers"]
+    lb = [x for x in lbs if host and x["DNSName"] == host]
+    lb_sgs = set(lb[0].get("SecurityGroups") or []) if len(lb) == 1 else set()
+    def tag(g, k):
+        return next((t["Value"] for t in g.get("Tags") or [] if t["Key"] == k), None)
+    front = [g for g in sgs if g["GroupId"] in lb_sgs and tag(g, "ingress.k8s.aws/resource") == "ManagedLBSecurityGroup"
+             and tag(g, "elbv2.k8s.aws/cluster") == a.cluster]
+    back = [g for g in sgs if g["GroupId"] in lb_sgs and tag(g, "elbv2.k8s.aws/resource") == "backend-sg"
+            and tag(g, "elbv2.k8s.aws/cluster") == a.cluster]
+    def rules(g):
+        out = []
+        for p in g.get("IpPermissions", []):
+            key = (p.get("IpProtocol"), p.get("FromPort"), p.get("ToPort"))
+            out += [(*key, "cidr", r.get("CidrIp")) for r in p.get("IpRanges", [])]
+            out += [(*key, "cidr6", r.get("CidrIpv6")) for r in p.get("Ipv6Ranges", [])]
+            out += [(*key, "prefix-list", r.get("PrefixListId")) for r in p.get("PrefixListIds", [])]
+            out += [(*key, "sg", r.get("GroupId")) for r in p.get("UserIdGroupPairs", [])]
+        return sorted(out, key=str)
+    want_front = [("tcp", 80, 80, "cidr", a.admin_cidr)]
+    alb_ok = (len(lb) == 1 and len(front) == 1 and len(back) == 1 and lb_sgs == {front[0]["GroupId"], back[0]["GroupId"]}
+              and rules(front[0]) == want_front and rules(back[0]) == [])
+    rec["alb_security_groups"] = {"alb_found": len(lb) == 1, "alb_sgs": sorted(lb_sgs),
+                                  "frontend": [(g["GroupId"], rules(g)) for g in front],
+                                  "backend": [(g["GroupId"], rules(g)) for g in back], "expected_frontend": want_front}
     C["7.g.imdsv2"] = bool(lts) and all(v == "required" for v in lts.values())
     C["7.g.no_open_ingress"] = bool(mine) and not open_sg
     C["7.g.efa_sg_self"] = efa_ok
+    C["7.g.alb_sg_admin_only"] = alb_ok
 
     rec["checks"] = C
     bad = [k for k, v in C.items() if not v]
