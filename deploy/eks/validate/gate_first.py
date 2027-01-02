@@ -4,7 +4,7 @@
   python3 gate_first.py --url <balancer or ALB URL> --ids-dir <dir with <name>.npy> --out <dir> [--tag <run tag>]
 
 Each prompt, in the order of gate_reference.json, is one POST /generate with its token ids, temperature 0 and
-max_new_tokens 1, sent after the previous one returned. The first token is output_ids[0]. The token-id files are
+max_new_tokens 1, sent after the previous one returned, with a unique x-correlation-id header. The first token is output_ids[0]. The token-id files are
 checked against the sha256 values in gate_reference.json before any request (a mismatch ends the run without
 requests). Send these as the first client requests after the pair is ready.
 
@@ -51,14 +51,15 @@ def main():
         ids = read_npy_int(os.path.join(a.ids_dir, f"{n}.npy"))
         body = {"input_ids": ids, "sampling_params": {"temperature": 0, "max_new_tokens": 1},
                 "rid": f"eks-gate-{n}-{a.tag}"}
-        r = post_json(a.url, "/generate", body, timeout=a.timeout)
+        cid = f"eks-gate-{n}-{a.tag}"   # x-correlation-id: the balancer trace's session field (gate_quiet.py)
+        r = post_json(a.url, "/generate", body, timeout=a.timeout, headers={"x-correlation-id": cid})
         j = r["json"] if isinstance(r["json"], dict) else {}
         first = (j.get("output_ids") or [None])[0]
         want = ref["prompts"][n]["first_token"]
         ok = r["status"] == 200 and first == want
         same += ok
         rec["prompts"][n] = {"status": r["status"], "first": first, "want": want, "equal": ok, "len": len(ids),
-                             "t_start": r["t_start"], "t_end": r["t_end"], "error": r.get("error"),
+                             "correlation_id": cid, "t_start": r["t_start"], "t_end": r["t_end"], "error": r.get("error"),
                              "body_head": None if r["status"] == 200 else r["text"][:500]}
         print(f"{n:8s} status {r['status']} first {first} want {want} {'OK' if ok else 'DIFF'}", flush=True)
     rec["t_end"] = now()
