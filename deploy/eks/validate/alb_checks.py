@@ -839,8 +839,9 @@ def match_backend(streams, posts, window=2.0):
 
 
 def judge_streams(a, s, w, logdir, th, es, targets, t_action, clocks, dec_node, t_obs_end, unc):
-    """Attributes each long stream to a balancer pod and checks the D-REV-68 span condition for the target pods, with
-    the node clocks converted to this host's clock. Returns (record, error or None, condition met, failures)."""
+    """Attributes each long stream to a balancer pod and checks the span condition (stream ends after the pod's
+    SIGTERM anchor and its ALB draining start) for the target pods, with the node clocks converted to this host's
+    clock. Returns (record, error or None, condition met, failures)."""
     traces = trace_lines(logdir)
     posts = [(clocks.to_host(t, dec_node), m.group(1)) for t, m in decode_lines(logdir, POST)]
     posts = [x for x in posts if x[0] >= s["t_long_start"] - 5]
@@ -940,7 +941,7 @@ def judge_streams(a, s, w, logdir, th, es, targets, t_action, clocks, dec_node, 
                 else:
                     err = f"no ALB draining recorded for {n} and the record is not complete enough to judge"
                     break
-    # record only: the earlier rules (original: the pod's deletionTimestamp; D-REV-67: its delete request)
+    # record only: the earlier rules (original rule: the pod's deletionTimestamp; an earlier draft: its delete request)
     rec["record_original_rule"] = any(x["ok"] and x["t_start"] < t_action and w.pods.get(n, {}).get("deletion")
                                       and x["t_end"] > parse_ts(w.pods[n]["deletion"])
                                       for x in s["long"] for n in targets)

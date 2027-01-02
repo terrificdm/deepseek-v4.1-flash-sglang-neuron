@@ -82,7 +82,7 @@ PATTERNS=(
   'private_path_home|/home/ubunt[u]'
   'private_path_agents|\.agent[s]/'
   'private_path_devcheckout|p4-de[v]'
-  'internal_feishu_id|ou_[0-9a-f]{20,}'
+  'internal_chat_id|ou_[0-9a-f]{20,}'
   'internal_tool|opencla[w]'
 )
 while IFS= read -r l; do [[ -z $l || $l == \#* ]] || PATTERNS+=("$l"); done < "$EXTRA_PATTERNS_FILE"
