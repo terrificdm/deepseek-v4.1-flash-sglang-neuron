@@ -113,6 +113,12 @@ for d in m.get("manifests", []):
   [ -n "$digest" ] || digest=$(aws ecr describe-images --region "$AWS_REGION" --repository-name "$ECR_REPOSITORY" \
     --image-ids imageTag="$IMAGE_TAG" --query 'imageDetails[0].imageDigest' --output text)
   log "waiting for the scan on push of $digest"
+  # the scan appears a little after the push; the waiter fails at once while it does not exist yet
+  for _ in $(seq 60); do
+    aws ecr describe-image-scan-findings --region "$AWS_REGION" --repository-name "$ECR_REPOSITORY" \
+      --image-id imageDigest="$digest" > /dev/null 2>&1 && break
+    sleep 5
+  done
   aws ecr wait image-scan-complete --region "$AWS_REGION" --repository-name "$ECR_REPOSITORY" \
     --image-id imageDigest="$digest" || die "the scan of $digest did not complete"
   aws ecr describe-image-scan-findings --region "$AWS_REGION" --repository-name "$ECR_REPOSITORY" \
