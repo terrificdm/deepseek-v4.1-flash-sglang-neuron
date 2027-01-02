@@ -747,24 +747,35 @@ Results of our run: [What was validated](#what-was-validated).
 
 **Status:** documentation only
 
-A PD set is one prefill node and one decode node in one AZ, with its own balancer. **A PD set never spans AZs**: the
-KV hand-off runs over EFA, which stays inside one AZ.
+A PD set is one prefill node and one decode node in one AZ. **A PD set never spans AZs**: the KV hand-off runs over
+EFA, which stays inside one AZ.
 
-To serve more traffic, add PD sets:
+To serve more traffic, add prefill and decode servers:
 
-- **Another PD set in the same AZ**: two more trn2 nodes (a larger node group or a second one) labelled for the new
-  set, and a second copy of the manifests with their own names (prefill, decode, Services, balancer). One balancer
-  Deployment serves one PD set: its `PREFILL_URL` and `DECODE_URL` point at that set's Services.
-- **A PD set in another AZ**: in that AZ, a trn2 node group on capacity there and a CPU node group for its balancers;
-  the set's balancer Deployment selects that AZ (`topology.kubernetes.io/zone`). Add the AZ's public subnet to
-  `ALB_SUBNET_IDS` (one subnet per AZ).
-- **One ALB for all sets**: give the balancer pods of every set one shared label and point the Ingress at one
-  Service that selects them all. The balancers of all sets are then targets of one target group, and
-  `least_outstanding_requests` sends each new request to the balancer, of any set, with the fewest requests in flight.
-  (Several target groups behind one rule split traffic by fixed weights, not by load.) The ALB itself may send a
-  request to a balancer in another AZ; only the traffic inside a PD set must stay in one AZ.
+- **The balancer rule is one AZ, not one set.** The balancer takes `--prefill` and `--decode` more than once. For each
+  request it picks the prefill DP replica with the fewest prefills in flight and, separately, the decode server with
+  the fewest requests in flight, so the prefill and the decode of one request can come from different sets. A
+  balancer must therefore list servers of one AZ only: a prefill in one AZ paired with a decode in another fails,
+  because the KV hand-off over EFA cannot cross AZs.
+- **More servers in the same AZ**: add trn2 nodes (a larger node group or a second one), deploy the extra prefill and
+  decode copies with their own names and Services, and start that AZ's balancer with one `--prefill` per prefill
+  Service and one `--decode` per decode Service. The shipped `pd-start.sh` passes one of each (`PREFILL_URL`,
+  `DECODE_URL`), so change its balancer command for this layout. One balancer Deployment in front of all of them
+  balances on the real prefill and decode load, and the ratio need not be 1:1 (for example 2 prefill servers to 1
+  decode server). We did not test a prefill handing its KV to the decode of another copy: it needs EFA between all
+  trn2 nodes of the AZ (the EFA security group allows all traffic inside itself) and the same parallel settings on
+  every prefill server and on every decode server.
+- **Servers in another AZ**: in that AZ, a trn2 node group on capacity there, a CPU node group, and a separate
+  balancer Deployment that selects that AZ (`topology.kubernetes.io/zone`) and lists only that AZ's servers. Add the
+  AZ's public subnet to `ALB_SUBNET_IDS` (one subnet per AZ).
+- **One ALB for all AZs**: give every balancer pod one shared label and point the Ingress at one Service that selects
+  them all. All balancers are then targets of one target group, and `least_outstanding_requests` sends each new
+  request to the balancer with the fewest requests in flight. (Several target groups behind one rule split traffic by
+  fixed weights, not by load.) The ALB may send a request to a balancer in another AZ; only the traffic between a
+  balancer and its prefill and decode servers must stay in one AZ.
 
-Balancer replicas share no state (each request gets a random bootstrap room), so a set can run more replicas.
+Balancer replicas share no state (each request gets a random bootstrap room), so a balancer Deployment can run more
+replicas. Each replica counts only its own requests in flight, so the least-loaded choice is made per replica.
 
 ## GPU node group (untested)
 

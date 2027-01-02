@@ -674,22 +674,30 @@ bash deploy/eks/validate/agentx_job.sh <dir>                      # 第 5 项：
 
 **状态：** 仅文档
 
-每套 PD 是同一个 AZ 里的一台 prefill 节点和一台 decode 节点，加上它自己的 balancer。**一套 PD 不跨 AZ**：KV 交接走
-EFA，EFA 只在一个 AZ 内。
+每套 PD 是同一个 AZ 里的一台 prefill 节点和一台 decode 节点。**一套 PD 不跨 AZ**：KV 交接走 EFA，EFA 只在一个 AZ 内。
 
-要承接更多流量，就加 PD：
+要承接更多流量，就加 prefill 和 decode 服务器：
 
-- **同一 AZ 再加一套**：再加两台 trn2 节点（扩大节点组或新建一个），打上新这一套的标签，再部署一份清单，用各自的名字
-  （prefill、decode、Service、balancer）。一个 balancer Deployment 只服务一套 PD：它的 `PREFILL_URL` 和 `DECODE_URL` 指向
-  这一套的 Service。
-- **其他 AZ 的一套**：在那个 AZ 建一个用该 AZ 容量的 trn2 节点组，再建一个 CPU 节点组跑它的 balancer；这套的 balancer
-  Deployment 按 `topology.kubernetes.io/zone` 选这个 AZ。把该 AZ 的公有子网加进 `ALB_SUBNET_IDS`（每个 AZ 一个子网）。
-- **所有套共用一个 ALB**：给每一套的 balancer pod 打一个共同的标签，Ingress 指向一个选中它们全部的 Service。这样所有套的
-  balancer 都在同一个目标组里，`least_outstanding_requests` 会把每个新请求交给（不论哪一套）在途请求最少的 balancer。
-  （一条规则后面挂多个目标组时，按固定权重分流，不看负载。）ALB 可以把请求发给另一个 AZ 的 balancer；只有一套 PD 内部的
-  流量必须留在一个 AZ。
+- **balancer 的限制是一个 AZ，不是一套。** balancer 的 `--prefill` 和 `--decode` 都可以给多个。每个请求，它挑在途
+  prefill 最少的 prefill DP 副本，再另外挑在途请求最少的 decode 服务器，所以一个请求的 prefill 和 decode 可能来自不同的
+  套。因此一个 balancer 只能列同一个 AZ 的服务器：一个 AZ 的 prefill 配上另一个 AZ 的 decode 会失败，因为走 EFA 的 KV
+  交接跨不了 AZ。
+- **同一 AZ 加服务器**：加 trn2 节点（扩大节点组或新建一个），用各自的名字和 Service 部署新增的 prefill、decode，再让这个
+  AZ 的 balancer 启动时每个 prefill Service 给一个 `--prefill`、每个 decode Service 给一个 `--decode`。仓库里的
+  `pd-start.sh` 只各传一个（`PREFILL_URL`、`DECODE_URL`），这种布局要改它的 balancer 启动命令。一个 balancer Deployment
+  挂在所有服务器前面，按 prefill 和 decode 的实际负载分配，配比也不必是 1:1（例如 2 台 prefill 配 1 台 decode）。prefill
+  把 KV 交给另一份部署里的 decode 这种情况我们没有测过：它要求这个 AZ 里所有 trn2 节点之间 EFA 都通（EFA 安全组允许组内
+  全部流量），并且所有 prefill、所有 decode 的并行设置各自相同。
+- **其他 AZ 的服务器**：在那个 AZ 建一个用该 AZ 容量的 trn2 节点组、一个 CPU 节点组，以及一个单独的 balancer
+  Deployment：按 `topology.kubernetes.io/zone` 选这个 AZ，只列这个 AZ 的服务器。把该 AZ 的公有子网加进 `ALB_SUBNET_IDS`
+  （每个 AZ 一个子网）。
+- **所有 AZ 共用一个 ALB**：给每个 balancer pod 打一个共同的标签，Ingress 指向一个选中它们全部的 Service。这样所有 balancer
+  都在同一个目标组里，`least_outstanding_requests` 会把每个新请求交给在途请求最少的 balancer。（一条规则后面挂多个目标组
+  时，按固定权重分流，不看负载。）ALB 可以把请求发给另一个 AZ 的 balancer；只有 balancer 和它的 prefill、decode 服务器之间
+  的流量必须留在一个 AZ。
 
-balancer 副本之间没有共享状态（每个请求随机取一个 bootstrap room），所以每套可以多开几个副本。
+balancer 副本之间没有共享状态（每个请求随机取一个 bootstrap room），所以一个 balancer Deployment 可以多开几个副本。每个副本
+只统计自己的在途请求，所以“挑负载最低的”是每个副本各自判断。
 
 ## GPU 节点组（未测试）
 
