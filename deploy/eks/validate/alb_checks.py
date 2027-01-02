@@ -31,8 +31,9 @@ the monotonic clock. Long streams are matched to decode access lines one to one 
 pod IP; ERROR when the best matchings differ in which streams they match). Target health (boto3, one client) and the
 EndpointSlices are sampled on a 1 s schedule and every sample is saved (<name>-samples.json); a gap over 3 s in the
 key interval is an ERROR; a complete record in which a serving target never drains is FAILED target_never_draining.
-Every follower and probe is recorded (PID, start, end, exit code, stderr); a follower that ends early, or a successful
-stream without its decode line, is an ERROR. drain: exactly one Ready balancer on the node and another elsewhere
+Every follower and probe is recorded (PID, start, end, exit code, stderr); log followers resume a dropped stream
+from their last saved line and record each reconnect; a decode follower that ends early (its pod gone), or a
+successful stream without its decode line, is an ERROR. drain: exactly one Ready balancer on the node and another elsewhere
 before it starts (else INVALID); the node is uncordoned in a finally block and checked (ERROR if it stays
 unschedulable). Needs python3 with boto3 on the client.
 """
@@ -231,6 +232,88 @@ class Proc:
                 "exited_before_stop": getattr(self, "exited_before_stop", None)}
 
 
+class Follower:
+    """kubectl logs -f of one pod into a file, resumed after a dropped stream: the API server can close a long stream
+    (for example with an HTTP/2 GOAWAY). After a drop, a new `kubectl logs -f --since-time=<last saved timestamp>`
+    appends to the same file (the overlap line is saved twice; readers drop exact duplicates); every drop is recorded.
+    The follower ends on stop(), or when the pod is gone (then alive() turns false: pod_gone records it). Same
+    interface as Proc (alive, stop, record, exited_before_stop)."""
+
+    def __init__(self, name, a, pod, container, out_path, since=None):
+        self.name, self.a, self.pod, self.container, self.out_path = name, a, pod, container, out_path
+        self.err_path = out_path + ".stderr"
+        self.since, self.reconnects, self.t_start = since, [], now()
+        self.t_exit = self.rc = self.t_stop = None
+        self.pod_gone = False
+        self.halt = threading.Event()
+        self.p = None
+        self.pids = []
+        open(out_path, "w").close()
+        self.th = threading.Thread(target=self._loop, daemon=True)
+        self.th.start()
+
+    def _args(self, since):
+        return (["kubectl", "-n", self.a.namespace, "logs", "-f", "--timestamps"]
+                + (["--since-time", since] if since else []) + [self.pod]
+                + (["-c", self.container] if self.container else []))
+
+    def _last_ts(self):
+        last = None
+        try:
+            for line in open(self.out_path, errors="replace"):
+                m = re.match(r"^(\d{4}-\d\d-\d\dT[0-9:.]+Z) ", line)
+                if m:
+                    last = m.group(1)
+        except OSError:
+            pass
+        return last
+
+    def _loop(self):
+        since = iso(self.since) if self.since else None
+        while not self.halt.is_set():
+            t0 = now()
+            with open(self.out_path, "a") as out, open(self.err_path, "a") as err:
+                self.p = subprocess.Popen(self._args(since), stdout=out, stderr=err)
+                self.pids.append(self.p.pid)
+                self.rc = self.p.wait()
+            if self.halt.is_set():
+                break
+            gone = sh(["kubectl", "-n", self.a.namespace, "get", "pod", self.pod], check=False, timeout=20).returncode != 0
+            self.reconnects.append({"started": t0, "dropped": now(), "rc": self.rc, "since": since, "pod_gone": gone})
+            if gone:
+                self.pod_gone = True
+                break
+            since = self._last_ts() or since
+            time.sleep(1)
+        self.t_exit = now()
+
+    def alive(self):
+        return self.t_exit is None
+
+    def stop(self):
+        if self.t_stop is None:
+            self.t_stop = now()
+            self.exited_before_stop = not self.alive()
+            self.halt.set()
+            if self.p and self.p.poll() is None:
+                self.p.terminate()
+                try:
+                    self.p.wait(10)
+                except subprocess.TimeoutExpired:
+                    self.p.kill()
+            self.th.join(15)
+
+    def record(self):
+        err = ""
+        try:
+            err = open(self.err_path, errors="replace").read()[-2000:]
+        except OSError:
+            pass
+        return {"name": self.name, "pids": self.pids, "pod": self.pod, "t_start": self.t_start, "t_exit": self.t_exit,
+                "t_stop": self.t_stop, "exit_code": self.rc, "stderr": err, "reconnects": self.reconnects,
+                "pod_gone": self.pod_gone, "exited_before_stop": getattr(self, "exited_before_stop", None)}
+
+
 def clock_sample(a, pod, container, n=7):
     """Offset of a pod's clock (= its node's clock) against this host. One kubectl exec runs a loop in the pod that
     prints `date +%s.%N` for each line it reads; once it runs, each line sent is bracketed by this host's clock
@@ -324,16 +407,17 @@ def decode_pod(a):
 def follow_decode(a, logdir, since):
     """Follows the decode's log (kubectl logs -f, from epoch time `since`) into <logdir>/decode.log for the whole
     check: without -f kubectl reads only the current file, and the kubelet rotates a busy decode log (10 MiB) within
-    minutes."""
-    return Proc("decode-log", ["kubectl", "-n", a.namespace, "logs", "-f", "--timestamps", "--since-time", iso(since),
-                               decode_pod(a)] + (["-c", a.decode_container] if a.decode_container else []),
-                os.path.join(logdir, "decode.log"))
+    minutes. Resumed after a dropped stream (Follower)."""
+    return Follower("decode-log", a, decode_pod(a), a.decode_container, os.path.join(logdir, "decode.log"), since)
 
 
 def decode_lines(logdir, pattern):
     """[(node time, match)] of the lines of <logdir>/decode.log that match `pattern`."""
-    res = []
+    res, seen = [], set()
     for line in open(os.path.join(logdir, "decode.log"), errors="replace"):
+        if line in seen:   # the overlap line of a resumed follower
+            continue
+        seen.add(line)
         m = re.search(pattern, line)
         if m:
             try:
@@ -649,9 +733,8 @@ class PodWatch(threading.Thread):
                                           for c in st.get("conditions") or [])
                     running = any((cs.get("state") or {}).get("running") for cs in st.get("containerStatuses") or [])
                     if running and md["name"] not in self.follow:
-                        self.follow[md["name"]] = Proc(f"log:{md['name']}", [
-                            "kubectl", "-n", self.a.namespace, "logs", "-f", "--timestamps", md["name"], "-c", "balancer"],
-                            os.path.join(self.logdir, md["name"] + ".log"))
+                        self.follow[md["name"]] = Follower(f"log:{md['name']}", self.a, md["name"], "balancer",
+                                                           os.path.join(self.logdir, md["name"] + ".log"))
             except Exception as ex:  # a failed poll is recorded and retried
                 self.pods.setdefault("_errors", []).append(str(ex)[:200])
             time.sleep(1)
@@ -694,7 +777,11 @@ def trace_lines(logdir):
     for fn in os.listdir(logdir):
         if not fn.endswith(".log") or fn == "decode.log":
             continue
+        seen = set()
         for line in open(os.path.join(logdir, fn), errors="replace"):
+            if line in seen:   # the overlap line of a resumed follower
+                continue
+            seen.add(line)
             parts = line.split(" ", 1)
             if len(parts) == 2 and parts[1].startswith("{"):
                 try:
