@@ -27,14 +27,15 @@ def _conn(url, timeout):
 
 def post_json(url, path, body, timeout=900, headers=None):
     """POST a JSON body (extra request `headers` optional); returns {status, json (or None), text, t_start, t_headers,
-    t_end}."""
+    t_end} (wall clock) and m_start, m_headers, m_end (monotonic clock, for durations)."""
     c, base = _conn(url, timeout)
     t0 = now()
-    rec = {"status": None, "json": None, "text": "", "t_start": t0}
+    rec = {"status": None, "json": None, "text": "", "t_start": t0, "m_start": time.monotonic()}
     try:
         c.request("POST", base + path, body=json.dumps(body), headers={"Content-Type": "application/json", **(headers or {})})
         r = c.getresponse()
         rec["t_headers"] = now()
+        rec["m_headers"] = time.monotonic()
         rec["status"] = r.status
         raw = r.read().decode("utf-8", "replace")
         rec["text"] = raw
@@ -46,6 +47,7 @@ def post_json(url, path, body, timeout=900, headers=None):
         rec["error"] = f"{type(e).__name__}: {e}"
     finally:
         rec["t_end"] = now()
+        rec["m_end"] = time.monotonic()
         c.close()
     return rec
 
@@ -68,7 +70,7 @@ def post_sse(url, path, body, timeout=900, stop=None, headers=None):
     closed_early, t_start, t_end, error}."""
     c, base = _conn(url, timeout)
     t0 = now()
-    rec = {"status": None, "events": [], "done": False, "closed_early": False, "t_start": t0}
+    rec = {"status": None, "events": [], "done": False, "closed_early": False, "t_start": t0, "m_start": time.monotonic()}
     try:
         c.request("POST", base + path, body=json.dumps(body), headers={"Content-Type": "application/json",
                                                                         "Accept": "text/event-stream", **(headers or {})})
@@ -90,17 +92,18 @@ def post_sse(url, path, body, timeout=900, stop=None, headers=None):
                 data = line[5:].strip()
                 if data == "[DONE]":
                     rec["done"] = True
-                    rec["events"].append({"t": now(), "event": ev, "data": "[DONE]"})
+                    rec["events"].append({"t": now(), "m": time.monotonic(), "event": ev, "data": "[DONE]"})
                     break
                 try:
                     d = json.loads(data)
                 except ValueError:
                     d = data
-                rec["events"].append({"t": now(), "event": ev, "data": d})
+                rec["events"].append({"t": now(), "m": time.monotonic(), "event": ev, "data": d})
                 ev = None
                 if stop and stop(rec["events"]):
                     rec["closed_early"] = True
                     rec["t_close"] = now()
+                    rec["m_close"] = time.monotonic()
                     try:
                         c.sock.shutdown(2)
                     except OSError:
@@ -110,6 +113,7 @@ def post_sse(url, path, body, timeout=900, stop=None, headers=None):
         rec["error"] = f"{type(e).__name__}: {e}"
     finally:
         rec["t_end"] = now()
+        rec["m_end"] = time.monotonic()
         c.close()
     return rec
 

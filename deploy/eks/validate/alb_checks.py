@@ -22,6 +22,18 @@ refusal is the SIGTERM anchor, since uvicorn closes its listening socket when it
 health and the Service's EndpointSlices are polled every second. A long stream of such a pod must have had its first
 event before the action and end normally after max(its pod's SIGTERM anchor, the start of its ALB target's
 draining). Every request is recorded.
+
+Evidence rules (ACCEPTANCE 2027-01-02 04:20Z): the decode log is followed (kubectl logs -f) for the whole check,
+from before the idle window of disconnect; the clocks of the decode and balancer nodes are measured against this host
+at the start and the end (ERROR above 1 s uncertainty) and their timestamps converted; client durations and waits use
+the monotonic clock. Long streams are matched to decode access lines one to one (least total difference, 2 s, same
+pod IP; ERROR when the best matchings differ in which streams they match). Target health (boto3, one client) and the
+EndpointSlices are sampled on a 1 s schedule and every sample is saved (<name>-samples.json); a gap over 3 s in the
+key interval is an ERROR; a complete record in which a serving target never drains is FAILED target_never_draining.
+Every follower and probe is recorded (PID, start, end, exit code, stderr); a follower that ends early, or a successful
+stream without its decode line, is an ERROR. drain: exactly one Ready balancer on the node and another elsewhere
+before it starts (else INVALID); the node is uncordoned in a finally block and checked (ERROR if it stays
+unschedulable). Needs python3 with boto3 on the client.
 """
 import argparse
 import datetime
@@ -160,7 +172,7 @@ def cmd_silent(a):
     r = post_json(a.url, "/v1/chat/completions", body, timeout=3600)
     j = r["json"] or {}
     ct = (j.get("usage") or {}).get("completion_tokens")
-    silent = (r.get("t_headers") or r["t_end"]) - r["t_start"]
+    silent = (r.get("m_headers") or r["m_end"]) - r["m_start"]   # monotonic clock
     rec.update({"request": body, "status": r["status"], "error": r.get("error"), "completion_tokens": ct,
                 "silent_s": silent, "t_start": iso(r["t_start"]), "t_end": iso(r["t_end"]),
                 "body_head": r["text"][:300]})
@@ -171,71 +183,236 @@ def cmd_silent(a):
     return finish(a, "silent", rec, "FAILED", f"status {r['status']} tokens {ct} silent {silent:.1f} s {r.get('error') or ''}")
 
 
-# ---- disconnect
-def decode_pod(a):
+# ---- observation tools: child processes, clocks, the decode log
+class Proc:
+    """A child process (log follower, in-pod probe) whose PID, start, end, exit code and stderr are recorded."""
+
+    def __init__(self, name, args, out_path):
+        self.name, self.args, self.out_path, self.err_path = name, args, out_path, out_path + ".stderr"
+        self.out, self.err = open(out_path, "w"), open(self.err_path, "w")
+        self.t_start = now()
+        self.p = subprocess.Popen(args, stdout=self.out, stderr=self.err)
+        self.t_exit = self.rc = self.t_stop = None
+        threading.Thread(target=self._wait, daemon=True).start()
+
+    def _wait(self):
+        self.rc = self.p.wait()
+        self.t_exit = now()
+
+    def alive(self):
+        return self.t_exit is None
+
+    def stop(self):
+        if self.t_stop is None:
+            self.t_stop = now()
+            self.exited_before_stop = not self.alive()
+            if self.alive():
+                self.p.terminate()
+                try:
+                    self.p.wait(10)
+                except subprocess.TimeoutExpired:
+                    self.p.kill()
+                time.sleep(0.2)
+            self.out.close()
+            self.err.close()
+
+    def record(self):
+        err = ""
+        try:
+            err = open(self.err_path, errors="replace").read()[-2000:]
+        except OSError:
+            pass
+        return {"name": self.name, "pid": self.p.pid, "args": self.args, "t_start": self.t_start, "t_exit": self.t_exit,
+                "t_stop": self.t_stop, "exit_code": self.rc, "stderr": err,
+                "exited_before_stop": getattr(self, "exited_before_stop", None)}
+
+
+def clock_sample(a, pod, container, n=7):
+    """Offset of a pod's clock (= its node's clock) against this host. One kubectl exec runs a loop in the pod that
+    prints `date +%s.%N` for each line it reads; once it runs, each line sent is bracketed by this host's clock
+    (send, receive), so the exec setup is outside the bracket. The sample with the shortest round trip gives
+    offset = pod - host midpoint, error bound = half that round trip."""
+    samples, err = [], None
+    try:
+        p = subprocess.Popen(["kubectl", "-n", a.namespace, "exec", "-i", pod, "-c", container, "--", "sh", "-c",
+                              "while read x; do date +%s.%N; done"], stdin=subprocess.PIPE, stdout=subprocess.PIPE,
+                             stderr=subprocess.PIPE, text=True, bufsize=1)
+        p.stdin.write("warmup\n")
+        p.stdin.flush()
+        p.stdout.readline()
+        for _ in range(n):
+            t0, m0 = now(), time.monotonic()
+            p.stdin.write("x\n")
+            p.stdin.flush()
+            line = p.stdout.readline()
+            m1 = time.monotonic()
+            t1 = t0 + (m1 - m0)
+            try:
+                tp = float(line.strip())
+            except ValueError:
+                continue
+            samples.append({"t_send": t0, "t_recv": t1, "pod_time": tp, "rtt": m1 - m0,
+                            "offset": tp - (t0 + t1) / 2, "error_bound": (m1 - m0) / 2})
+            time.sleep(0.1)
+        p.stdin.close()
+        p.wait(10)
+    except Exception as ex:  # no sample: Clocks.check reports it
+        err = f"{type(ex).__name__}: {ex}"
+    best = min(samples, key=lambda x: x["rtt"]) if samples else None
+    return {"pod": pod, "container": container, "samples": samples, "best": best, "error": err}
+
+
+class Clocks:
+    """Clock offsets of the nodes that write evidence timestamps (balancer pods, decode pod), measured at the start and
+    the end of a check; node times are converted to this host's clock with the start offset. ERROR when a node has no
+    sample, or its error bound plus drift exceeds MAX_CLOCK_UNCERTAINTY seconds."""
+    MAX = 1.0
+
+    def __init__(self, a):
+        self.a, self.start, self.end = a, {}, {}
+
+    def measure(self, which, pods):   # pods: [(pod, container, node)]
+        tab = self.start if which == "start" else self.end
+        for pod, container, node in pods:
+            if node in tab and tab[node].get("best"):
+                continue
+            r = clock_sample(self.a, pod, container)
+            r["node"] = node
+            if r["best"]:
+                tab[node] = r
+
+    def offset(self, node):
+        return self.start[node]["best"]["offset"]
+
+    def to_host(self, t, node):
+        return t - self.offset(node)
+
+    def check(self, nodes):
+        problems, summary = [], {}
+        for n in nodes:
+            st, en = self.start.get(n), self.end.get(n)
+            if not st:
+                problems.append(f"no clock sample for node {n}")
+                continue
+            drift = None if not en else en["best"]["offset"] - st["best"]["offset"]
+            unc = st["best"]["error_bound"] + (abs(drift) if drift is not None else 0)
+            summary[n] = {"offset_start": st["best"]["offset"], "error_bound_start": st["best"]["error_bound"],
+                          "offset_end": en["best"]["offset"] if en else None, "drift": drift, "uncertainty": unc}
+            if unc > self.MAX:
+                problems.append(f"clock of node {n} uncertain by {unc:.3f} s")
+        return summary, problems
+
+    def record(self):
+        return {"start": self.start, "end": self.end}
+
+
+def decode_pod_info(a):
     pods = kjson(a, "get", "pods", "-l", a.decode_selector)["items"]
     if len(pods) != 1:
         raise RuntimeError(f"{len(pods)} pods match {a.decode_selector}, expected 1")
-    return pods[0]["metadata"]["name"]
+    return pods[0]["metadata"]["name"], pods[0]["spec"].get("nodeName")
 
 
-def decode_batches(a, pod, since):
-    """[(t, running)] of the decode's 'Decode batch, #running-req: N' lines since epoch time `since`."""
-    out = sh(["kubectl", "-n", a.namespace, "logs", pod, "--timestamps", "--since-time", iso(since)]
-             + (["-c", a.decode_container] if a.decode_container else [])).stdout
+def decode_pod(a):
+    return decode_pod_info(a)[0]
+
+
+def follow_decode(a, logdir, since):
+    """Follows the decode's log (kubectl logs -f, from epoch time `since`) into <logdir>/decode.log for the whole
+    check: without -f kubectl reads only the current file, and the kubelet rotates a busy decode log (10 MiB) within
+    minutes."""
+    return Proc("decode-log", ["kubectl", "-n", a.namespace, "logs", "-f", "--timestamps", "--since-time", iso(since),
+                               decode_pod(a)] + (["-c", a.decode_container] if a.decode_container else []),
+                os.path.join(logdir, "decode.log"))
+
+
+def decode_lines(logdir, pattern):
+    """[(node time, match)] of the lines of <logdir>/decode.log that match `pattern`."""
     res = []
-    for line in out.splitlines():
-        m = re.search(r"Decode batch.*?#running-req: (\d+)", line)
+    for line in open(os.path.join(logdir, "decode.log"), errors="replace"):
+        m = re.search(pattern, line)
         if m:
-            res.append((parse_ts(line.split(" ", 1)[0]), int(m.group(1))))
+            try:
+                res.append((parse_ts(line.split(" ", 1)[0]), m))
+            except ValueError:
+                pass
     return res
 
 
+BATCH = r"Decode batch.*?#running-req: (\d+)"
+POST = r'INFO:\s+([0-9a-fA-F.:]+):\d+ - "POST /v1/chat/completions'
+
+
+# ---- disconnect
 def cmd_disconnect(a):
-    pod = decode_pod(a)
-    rec = {"url": a.url, "decode_pod": pod, "max_tokens": a.max_tokens}
+    os.makedirs(a.out, exist_ok=True)
+    logdir = os.path.join(a.out, "disconnect-logs")
+    os.makedirs(logdir, exist_ok=True)
+    pod, node = decode_pod_info(a)
+    rec = {"url": a.url, "decode_pod": pod, "decode_node": node, "max_tokens": a.max_tokens}
+    clocks = Clocks(a)
+    clocks.measure("start", [(pod, a.decode_container, node)])
     t_pre = now()
-    time.sleep(a.idle_wait)
-    pre = [x for x in decode_batches(a, pod, t_pre - 30) if x[1] >= 1 and x[0] <= now()]
-    rec["busy_lines_before"] = len(pre)
-    if pre:
-        return finish(a, "disconnect", rec, "INVALID", "decode was not idle in the 30 s before the check")
-    body = long_body(a.max_tokens, True)
+    dec = follow_decode(a, logdir, t_pre - 1)
+    try:
+        time.sleep(a.idle_wait)
 
-    def stop(events):
-        n = sum(1 for e in events if isinstance(e["data"], dict) and any(
+        def busy(lo, hi):   # Decode batch lines with N >= 1 in [lo, hi) of this host's clock
+            return [(clocks.to_host(t, node), int(m.group(1))) for t, m in decode_lines(logdir, BATCH)
+                    if int(m.group(1)) >= 1 and lo <= clocks.to_host(t, node) < hi]
+        t_check = now()
+        if busy(t_check - 30, t_check):
+            rec["busy_lines_before"] = busy(t_check - 30, t_check)
+            return finish(a, "disconnect", rec, "INVALID", "decode was not idle in the 30 s before the check")
+        body = long_body(a.max_tokens, True)
+
+        def stop(events):
+            n = sum(1 for e in events if isinstance(e["data"], dict) and any(
+                (c.get("delta") or {}).get("content") for c in e["data"].get("choices") or []))
+            return n >= a.chunks and events[-1]["m"] - events[0]["m"] >= a.min_secs
+
+        r = post_sse(a.url, "/v1/chat/completions", body, timeout=3600, stop=stop)
+        rec.update({"request": body, "status": r["status"], "closed_early": r["closed_early"], "error": r.get("error"),
+                    "t_start": iso(r["t_start"])})
+        if not r["closed_early"]:
+            return finish(a, "disconnect", rec, "FAILED", f"the stream did not reach the close point (status {r['status']})")
+        t, t0 = r["t_close"], r["t_start"]
+        chunks = sum(1 for e in r["events"] if isinstance(e["data"], dict) and any(
             (c.get("delta") or {}).get("content") for c in e["data"].get("choices") or []))
-        return n >= a.chunks and now() - events[0]["t"] >= a.min_secs
-
-    r = post_sse(a.url, "/v1/chat/completions", body, timeout=3600, stop=stop)
-    rec.update({"request": body, "status": r["status"], "closed_early": r["closed_early"], "error": r.get("error"),
-                "t_start": iso(r["t_start"])})
-    if not r["closed_early"]:
-        return finish(a, "disconnect", rec, "FAILED", f"the stream did not reach the close point (status {r['status']})")
-    t = r["t_close"]
-    chunks = sum(1 for e in r["events"] if isinstance(e["data"], dict) and any(
-        (c.get("delta") or {}).get("content") for c in e["data"].get("choices") or []))
-    toks = (chat_usage(r["events"]) or {}).get("completion_tokens")
-    first = next((e["t"] for e in r["events"]), r["t_start"])
-    rec.update({"t_close": iso(t), "content_chunks_before_close": chunks, "tokens_before_close": toks})
-    if not toks:
-        return finish(a, "disconnect", rec, "ERROR", "no usage.completion_tokens in the stream (stream_options): "
-                      "the check could not be evaluated")
-    rate = toks / max(t - first, 1e-3)
-    remaining = (a.max_tokens - toks) / rate
-    rec.update({"rate_tokens_per_s": rate, "remaining_s_if_not_released": remaining})
-    wait = t + 120 - now()
-    if wait > 0:
-        time.sleep(wait)
-    lines = decode_batches(a, pod, r["t_start"] - 5)
-    during = [x for x in lines if r["t_start"] <= x[0] <= t and x[1] >= 1]
-    late = [x for x in lines if t + 30 < x[0] <= t + 120 and x[1] >= 1]
-    last_busy = max((x[0] for x in lines if x[1] >= 1 and x[0] <= t + 120), default=None)
-    after = post_json(a.url, "/v1/chat/completions", short_body(), timeout=300)
-    rec.update({"busy_lines_during": len(during), "busy_lines_after_t_plus_30": len(late),
-                "last_busy_line_after_close_s": None if last_busy is None else last_busy - t,
-                "decode_lines": [(iso(x), n) for x, n in lines][-400:],
-                "after_request_status": after["status"]})
+        toks = (chat_usage(r["events"]) or {}).get("completion_tokens")
+        m_first = next((e["m"] for e in r["events"]), r["m_start"])
+        rec.update({"t_close": iso(t), "content_chunks_before_close": chunks, "tokens_before_close": toks})
+        if not toks:
+            return finish(a, "disconnect", rec, "ERROR", "no usage.completion_tokens in the stream (stream_options): "
+                          "the check could not be evaluated")
+        rate = toks / max(r["m_close"] - m_first, 1e-3)
+        remaining = (a.max_tokens - toks) / rate
+        rec.update({"rate_tokens_per_s": rate, "remaining_s_if_not_released": remaining})
+        while time.monotonic() < r["m_close"] + 120 + 2:   # monotonic wait to t + 120 s (plus 2 s for the log)
+            time.sleep(0.5)
+        after = post_json(a.url, "/v1/chat/completions", short_body(), timeout=300)
+        rec["after_request_status"] = after["status"]
+        alive = dec.alive()
+    finally:
+        dec.stop()
+    clocks.measure("end", [(pod, a.decode_container, node)])
+    csum, cprob = clocks.check([node])
+    rec.update({"decode_follower": dec.record(), "clocks": clocks.record(), "clock_summary": csum})
+    if not alive or dec.record()["exited_before_stop"]:
+        return finish(a, "disconnect", rec, "ERROR", "the decode log follower ended before t + 120 s")
+    if cprob:
+        return finish(a, "disconnect", rec, "ERROR", "; ".join(cprob))
+    pre = busy(t0 - 30, t0)
+    during = busy(t0, t + 1e-9)
+    late = [x for x in busy(t + 30, t + 120 + 1e-9) if x[0] > t + 30]
+    allb = busy(t0 - 30, t + 120 + 1e-9)
+    rec.update({"windows_host_clock": {"idle": [iso(t0 - 30), iso(t0)], "during": [iso(t0), iso(t)],
+                                       "released": [iso(t + 30), iso(t + 120)]},
+                "busy_lines_before": len(pre), "busy_lines_during": len(during), "busy_lines_after_t_plus_30": len(late),
+                "last_busy_line_after_close_s": max((x[0] - t for x in allb if x[0] >= t), default=None),
+                "decode_busy_lines_host_clock": [(iso(x), n) for x, n in allb][-400:]})
+    if pre:
+        return finish(a, "disconnect", rec, "INVALID", "decode was not idle in the 30 s before the request")
     if remaining <= 60:
         return finish(a, "disconnect", rec, "INVALID",
                       f"the request would have ended {remaining:.0f} s after the close: rerun with --max-tokens {2 * a.max_tokens}")
@@ -258,6 +435,7 @@ class Traffic:
         self.lock = threading.Lock()
         self.first = [threading.Event() for _ in range(a.long_streams)]
         self.t_long_start = self.t_short_start = None
+        self.short_threads, self.threads = [], []
 
     def _long(self, i):
         rid = f"eks-{self.tag}-L{i}"
@@ -276,7 +454,8 @@ class Traffic:
                "done_marker": bool(r["events"]) and r["events"][-1]["data"] == "[DONE]",
                "finish": chat_finish(r["events"]), "completion_tokens": usage.get("completion_tokens"),
                "events": len(r["events"]), "t_start": r["t_start"], "t_first_event": t_first[0] if t_first else None,
-               "t_end": r["t_end"], "body_head": (r.get("text") or "")[:300] or None}
+               "t_end": r["t_end"], "duration_s_monotonic": r["m_end"] - r["m_start"],
+               "body_head": (r.get("text") or "")[:300] or None}
         rec["ok"] = (r["status"] == 200 and rec["done_marker"] and not r.get("error") and rec["finish"] == "length"
                      and rec["completion_tokens"] == self.a.max_tokens)
         with self.lock:
@@ -300,17 +479,16 @@ class Traffic:
             time.sleep(0.5)
 
     def start(self):
-        self.t_long_start = now()
-        self.threads = []
+        self.t_long_start, self.m_long_start = now(), time.monotonic()
         for i in range(self.a.long_streams):
             t = threading.Thread(target=self._long, args=(i,), daemon=True)
             t.start()
             self.threads.append(t)
             if i < self.a.long_streams - 1:
                 time.sleep(self.a.long_gap)
-        deadline = now() + 120
+        deadline = time.monotonic() + 120
         for e in self.first:
-            e.wait(max(deadline - now(), 0))
+            e.wait(max(deadline - time.monotonic(), 0))
         time.sleep(2)
         self.t_short_start = now()
         self.short_threads = [threading.Thread(target=self._short, args=(w,), daemon=True) for w in range(2)]
@@ -331,44 +509,85 @@ class Traffic:
                                         for s in sorted({x["status"] for x in self.short}, key=str)}}
 
 
-class Poller(threading.Thread):
-    """Calls fn() every second and keeps the changes of its {key: value} result as a timeline {key: [[t, value]]}."""
+MAX_POLL_GAP = 3.0   # seconds between two successful samples (1 s schedule): a larger gap is an incomplete record
 
-    def __init__(self, fn):
+
+class Poller(threading.Thread):
+    """Calls fn() on a fixed 1 s schedule (a slow call skips the missed ticks) and saves every sample: start, end, ok or
+    error, the full {key: value} state. timeline {key: [[t, value]]} keeps the changes (t = the sample's end)."""
+
+    def __init__(self, name, fn):
         super().__init__(daemon=True)
-        self.fn, self.timeline, self.errors, self.halt = fn, {}, [], threading.Event()
+        self.name, self.fn, self.samples, self.timeline, self.halt = name, fn, [], {}, threading.Event()
 
     def run(self):
+        m0, k = time.monotonic(), 0
         while not self.halt.is_set():
-            t = now()
+            ts = now()
             try:
-                for k, v in self.fn().items():
-                    tl = self.timeline.setdefault(k, [])
+                state, err = self.fn(), None
+            except Exception as ex:  # a failed sample is recorded; the gap check decides whether it matters
+                state, err = None, f"{type(ex).__name__}: {str(ex)[:200]}"
+            te = now()
+            self.samples.append({"t_start": ts, "t_end": te, "ok": err is None, "state": state, "error": err})
+            if err is None:
+                for key, v in state.items():
+                    tl = self.timeline.setdefault(key, [])
                     if not tl or tl[-1][1] != v:
-                        tl.append([t, v])
-            except Exception as ex:  # a failed poll is recorded and retried
-                self.errors.append([t, str(ex)[:200]])
-            time.sleep(1)
+                        tl.append([te, v])
+            k += 1
+            while m0 + k < time.monotonic():
+                k += 1
+            self.halt.wait(max(m0 + k - time.monotonic(), 0))
+
+    def max_gap(self, lo, hi):
+        """The largest interval between consecutive successful samples (start times) that overlaps [lo, hi], counting
+        the last sample at or before lo and the first at or after hi (infinite when either is missing)."""
+        ts = sorted(x["t_start"] for x in self.samples if x["ok"])
+        before = [t for t in ts if t <= lo]
+        after = [t for t in ts if t >= hi]
+        if not before or not after:
+            return float("inf")
+        pts = [before[-1]] + [t for t in ts if lo < t < hi] + [after[0]]
+        return max(b_ - a_ for a_, b_ in zip(pts, pts[1:]))
+
+    def state_at(self, key, t_before):
+        """The key's value in the last successful sample that ended before t_before (None if absent)."""
+        last = None
+        for x in self.samples:
+            if x["ok"] and x["t_end"] < t_before:
+                last = (x["state"] or {}).get(key)
+        return last
+
+    def record(self):
+        ok = [x for x in self.samples if x["ok"]]
+        ts = [x["t_start"] for x in ok]
+        return {"name": self.name, "samples": len(self.samples), "ok": len(ok),
+                "errors": [x for x in self.samples if not x["ok"]][-50:],
+                "max_gap_s": max((b - a_ for a_, b in zip(ts, ts[1:])), default=None)}
 
 
-def target_group_arns(a):
-    aws = os.environ.get("AWS_CLI", "aws")
+def target_group_arns(a, elb):
     ing = kjson(a, "get", "ingress", a.ingress)
     host = ((ing.get("status") or {}).get("loadBalancer") or {}).get("ingress", [{}])[0].get("hostname")
-    lbs = json.loads(sh([aws, "elbv2", "describe-load-balancers", "--output", "json"]).stdout)["LoadBalancers"]
+    lbs = elb.describe_load_balancers()["LoadBalancers"]
     arn = next(x["LoadBalancerArn"] for x in lbs if x["DNSName"].lower() == (host or "").lower())
-    return [tg["TargetGroupArn"] for tg in json.loads(sh([aws, "elbv2", "describe-target-groups", "--load-balancer-arn",
-                                                          arn, "--output", "json"]).stdout)["TargetGroups"]]
+    return [tg["TargetGroupArn"] for tg in elb.describe_target_groups(LoadBalancerArn=arn)["TargetGroups"]]
 
 
-def target_health_fn(a, arns):
-    aws = os.environ.get("AWS_CLI", "aws")
+def elb_client():
+    """One long-lived ELBv2 client (boto3): a call takes tens of milliseconds, so the 1 s schedule holds."""
+    import boto3
+    from botocore.config import Config
+    return boto3.client("elbv2", region_name=os.environ.get("AWS_REGION") or os.environ.get("AWS_DEFAULT_REGION"),
+                        config=Config(retries={"mode": "standard", "max_attempts": 3}, read_timeout=5, connect_timeout=5))
 
+
+def target_health_fn(elb, arns):
     def fn():
         out = {}
         for arn in arns:
-            for d in json.loads(sh([aws, "elbv2", "describe-target-health", "--target-group-arn", arn, "--output", "json"],
-                                   timeout=20).stdout)["TargetHealthDescriptions"]:
+            for d in elb.describe_target_health(TargetGroupArn=arn)["TargetHealthDescriptions"]:
                 out[d["Target"]["Id"]] = (d["TargetHealth"]["State"], d["TargetHealth"].get("Reason"))
         return out
     return fn
@@ -377,7 +596,9 @@ def target_health_fn(a, arns):
 def endpointslice_fn(a):
     def fn():
         out = {}
-        for es in kjson(a, "get", "endpointslices", "-l", f"kubernetes.io/service-name={a.balancer_service}")["items"]:
+        for es in json.loads(sh(["kubectl", "-n", a.namespace, "get", "endpointslices", "-l",
+                                 f"kubernetes.io/service-name={a.balancer_service}", "-o", "json"],
+                                timeout=5).stdout)["items"]:
             for ep in es.get("endpoints") or []:
                 c = ep.get("conditions") or {}
                 for ip in ep.get("addresses") or []:
@@ -399,7 +620,7 @@ PROBE = ("import socket,time\n"
 
 class PodWatch(threading.Thread):
     """Polls the balancer pods every second: when each pod was first seen, its IP and node, its deletionTimestamp and
-    deletionGracePeriodSeconds; follows each pod's log (kubectl logs -f) into <out>/<name>-logs/ once it runs."""
+    deletionGracePeriodSeconds; follows each pod's log (kubectl logs -f, a recorded Proc) into <logdir> once it runs."""
 
     def __init__(self, a, logdir):
         super().__init__(daemon=True)
@@ -424,10 +645,9 @@ class PodWatch(threading.Thread):
                                           for c in st.get("conditions") or [])
                     running = any((cs.get("state") or {}).get("running") for cs in st.get("containerStatuses") or [])
                     if running and md["name"] not in self.follow:
-                        f = open(os.path.join(self.logdir, md["name"] + ".log"), "w")
-                        self.follow[md["name"]] = subprocess.Popen(
-                            ["kubectl", "-n", self.a.namespace, "logs", "-f", "--timestamps", md["name"], "-c", "balancer"],
-                            stdout=f, stderr=subprocess.STDOUT)
+                        self.follow[md["name"]] = Proc(f"log:{md['name']}", [
+                            "kubectl", "-n", self.a.namespace, "logs", "-f", "--timestamps", md["name"], "-c", "balancer"],
+                            os.path.join(self.logdir, md["name"] + ".log"))
             except Exception as ex:  # a failed poll is recorded and retried
                 self.pods.setdefault("_errors", []).append(str(ex)[:200])
             time.sleep(1)
@@ -437,25 +657,24 @@ class PodWatch(threading.Thread):
         self.join()
         time.sleep(5)
         for p in self.follow.values():
-            if p.poll() is None:
-                p.terminate()
+            p.stop()
 
 
 def start_probe(a, pod, logdir):
-    f = open(os.path.join(logdir, pod + ".probe"), "w")
-    return subprocess.Popen(["kubectl", "-n", a.namespace, "exec", pod, "-c", "balancer", "--", "python3", "-u", "-c",
-                             PROBE % a.balancer_port], stdout=f, stderr=subprocess.STDOUT)
+    return Proc(f"probe:{pod}", ["kubectl", "-n", a.namespace, "exec", pod, "-c", "balancer", "--", "python3", "-u",
+                                 "-c", PROBE % a.balancer_port], os.path.join(logdir, pod + ".probe"))
 
 
-def probe_times(logdir, pod, t_action):
+def probe_times(logdir, pod, t_action, to_host):
     """The pod's SIGTERM anchor: the first 'refused' of its in-pod 1 s TCP probe of its own port, after an 'ok' before
-    the action (uvicorn closes its listening socket when it handles SIGTERM, so this is at or after SIGTERM)."""
+    the action (uvicorn closes its listening socket when it handles SIGTERM, so this is at or after SIGTERM). The
+    probe's times are the pod's clock, converted with to_host."""
     rows = []
     try:
         for line in open(os.path.join(logdir, pod + ".probe")):
             f = line.split()
             if len(f) == 2 and re.match(r"^\d+\.\d+$", f[0]):
-                rows.append((float(f[0]), f[1]))
+                rows.append((to_host(float(f[0])), f[1]))
     except OSError:
         pass
     ok_before = any(r == "ok" and t < t_action for t, r in rows)
@@ -466,10 +685,10 @@ def probe_times(logdir, pod, t_action):
 
 
 def trace_lines(logdir):
-    """{correlation id: (pod, trace line)} from the followed balancer logs (the --trace-file lines on stdout)."""
+    """{correlation id: [(pod, trace line)]} from the followed balancer logs (the --trace-file lines on stdout)."""
     out = {}
     for fn in os.listdir(logdir):
-        if not fn.endswith(".log"):
+        if not fn.endswith(".log") or fn == "decode.log":
             continue
         for line in open(os.path.join(logdir, fn), errors="replace"):
             parts = line.split(" ", 1)
@@ -481,31 +700,6 @@ def trace_lines(logdir):
                 if j.get("session"):
                     out.setdefault(j["session"], []).append((fn[:-4], j))
     return out
-
-
-def follow_decode(a, logdir):
-    """Follows the decode's log into <logdir>/decode.log for the whole check: `kubectl logs` without -f reads only the
-    current file, and the kubelet rotates a busy decode log (10 MiB) within minutes."""
-    f = open(os.path.join(logdir, "decode.log"), "w")
-    return subprocess.Popen(["kubectl", "-n", a.namespace, "logs", "-f", "--timestamps", "--since=30s", decode_pod(a)]
-                            + (["-c", a.decode_container] if a.decode_container else []), stdout=f, stderr=subprocess.STDOUT)
-
-
-def decode_posts(a, since, logdir=None):
-    """[(t, source ip)] of the decode's 'POST /v1/chat/completions' access lines since epoch time `since` (from the
-    followed log in <logdir>/decode.log when there is one)."""
-    path = os.path.join(logdir, "decode.log") if logdir else None
-    if path and os.path.exists(path):
-        out = open(path, errors="replace").read()
-    else:
-        out = sh(["kubectl", "-n", a.namespace, "logs", decode_pod(a), "--timestamps", "--since-time", iso(since)]
-                 + (["-c", a.decode_container] if a.decode_container else [])).stdout
-    res = []
-    for line in out.splitlines():
-        m = re.search(r'INFO:\s+([0-9a-fA-F.:]+):\d+ - "POST /v1/chat/completions', line)
-        if m:
-            res.append((parse_ts(line.split(" ", 1)[0]), m.group(1)))
-    return res
 
 
 def pod_events(a, names):
@@ -520,117 +714,222 @@ def pod_events(a, names):
     return out
 
 
-def judge_streams(a, s, w, logdir, th, es, targets, t_action):
-    """Attributes each long stream to a balancer pod and checks the D-REV-68 span condition for the target pods.
-    Returns (record, error or None, condition met)."""
+def match_backend(streams, posts, window=2.0):
+    """Global one-to-one matching of long streams to decode access lines: stream k may take line j when the line comes
+    from the stream's balancer pod IP and |t_line - t_stream| <= window; among the matchings with the most matched
+    streams, the one with the least total difference. Returns (assignment {k: j}, ambiguous): ambiguous when two such
+    maximum matchings leave different streams unmatched (the attribution result would depend on the choice)."""
+    cand = {k: [(abs(posts[j][0] - st["t"]), j) for j in range(len(posts))
+                if posts[j][1] == st["ip"] and abs(posts[j][0] - st["t"]) <= window]
+            for k, st in streams.items() if st.get("t") is not None and st.get("ip")}
+    best = {"n": -1, "cost": None, "assign": {}, "matched_sets": set()}
+    keys = sorted(cand)
+
+    def rec_(i, used, assign, cost):
+        if i == len(keys):
+            n = len(assign)
+            ms = frozenset(assign)
+            if n > best["n"]:
+                best.update(n=n, cost=cost, assign=dict(assign), matched_sets={ms})
+            elif n == best["n"]:
+                best["matched_sets"].add(ms)
+                if cost < best["cost"]:
+                    best.update(cost=cost, assign=dict(assign))
+            return
+        k = keys[i]
+        for d, j in cand[k]:
+            if j not in used:
+                assign[k] = j
+                rec_(i + 1, used | {j}, assign, cost + d)
+                del assign[k]
+        rec_(i + 1, used, assign, cost)
+    rec_(0, frozenset(), {}, 0.0)
+    return best["assign"], len(best["matched_sets"]) > 1
+
+
+def judge_streams(a, s, w, logdir, th, es, targets, t_action, clocks, dec_node, t_obs_end):
+    """Attributes each long stream to a balancer pod and checks the D-REV-68 span condition for the target pods, with
+    the node clocks converted to this host's clock. Returns (record, error or None, condition met, failures)."""
     traces = trace_lines(logdir)
-    posts = [x for x in decode_posts(a, s["t_long_start"] - 5, logdir) if x[0] >= s["t_long_start"] - 5]
+    posts = [(clocks.to_host(t, dec_node), m.group(1)) for t, m in decode_lines(logdir, POST)]
+    posts = [x for x in posts if x[0] >= s["t_long_start"] - 5]
     ip = {n: w.pods.get(n, {}).get("ip") for n in w.pods if not n.startswith("_")}
+    node = {n: w.pods.get(n, {}).get("node") for n in w.pods if not n.startswith("_")}
     evs = pod_events(a, targets)
-    anchors = {}
+    anchors, failures = {}, []
+    t_last_stream = max([x["t_end"] for x in s["long"]] + [t_action])
     for n in targets:
         e = w.pods.get(n, {})
-        pr = probe_times(logdir, n, t_action)
+        pr = probe_times(logdir, n, t_action, lambda t, nd=node.get(n): clocks.to_host(t, nd))
         # the transition of the pod's IP into draining after the action (an IP can be reused by a later pod while the
         # earlier pod's target still drains, so a draining state already present before the action does not count)
-        drain_start, prev = None, None
+        drain_start, prev = None, th.state_at(ip.get(n), t_action) if ip.get(n) else None
+        prev = prev[0] if prev else None
         for t, v in th.timeline.get(ip.get(n), []) if ip.get(n) else []:
-            if v[0] == "draining" and prev not in (None, "draining") and t >= t_action:
+            if t < t_action:
+                continue
+            if v[0] == "draining" and prev != "draining":
                 drain_start = t
                 break
             prev = v[0]
-        dreq = parse_ts(e["deletion"]) - float(e["deletion_grace_s"]) if "deletion" in e and e.get("deletion_grace_s") is not None else None
+        baseline = th.state_at(ip.get(n), t_action) if ip.get(n) else None
+        dreq = (parse_ts(e["deletion"]) - float(e["deletion_grace_s"])
+                if "deletion" in e and e.get("deletion_grace_s") is not None else None)
         kill = [parse_ts(x["time"]) for x in evs[n] if x["reason"] == "Killing" and x["time"]]
         es_tl = es.timeline.get(ip.get(n), [])
-        anchors[n] = {"ip_recorded": bool(ip.get(n)), "probe": pr, "sigterm_anchor_first_refused": pr["first_refused"],
-                      "target_draining_start": drain_start,
-                      "target_health_timeline": th.timeline.get(ip.get(n), []),
-                      "endpointslice_timeline": es_tl,
+        gap_th = th.max_gap(t_action - 2, t_last_stream)   # the key interval: the action to the last stream's end
+        gap_es = es.max_gap(t_action - 2, t_last_stream)
+        anchors[n] = {"ip_recorded": bool(ip.get(n)), "node": node.get(n), "probe": pr,
+                      "sigterm_anchor_first_refused": pr["first_refused"], "target_draining_start": drain_start,
+                      "target_baseline_before_action": baseline,
+                      "target_health_timeline": th.timeline.get(ip.get(n), []), "endpointslice_timeline": es_tl,
+                      "endpointslice_terminating": next((t for t, v in es_tl if v[2] is True and t >= t_action), None),
                       "endpointslice_first_not_ready": next((t for t, v in es_tl if v[0] is False), None),
+                      "target_health_max_gap_s": gap_th, "endpointslice_max_gap_s": gap_es,
                       "delete_request": dreq, "deletionTimestamp": e.get("deletion"),
                       "deletionGracePeriodSeconds": e.get("deletion_grace_s"),
                       "killing_event": min(kill) if kill else None,
                       "watch_first_saw_deletion": e.get("deletion_seen"), "action": t_action, "events": evs[n]}
         anchors[n]["gate"] = (None if pr["first_refused"] is None or drain_start is None
                               else max(pr["first_refused"], drain_start))
-    streams, used = [], set()
+    info = {}
     for x in s["long"]:
         tr = traces.get(x["id"], [])
         pod, line = (tr[0] if len(tr) == 1 else (None, None))
-        backend = None
-        if line and ip.get(pod) and line.get("d_headers_ms") is not None:
-            # the closest decode line from the pod's IP within 2 s, each decode line used for one stream only
-            t_d = line["recv_ns"] / 1e9 + line["d_headers_ms"] / 1e3
-            c = sorted((abs(t - t_d), k) for k, (t, src) in enumerate(posts)
-                       if src == ip[pod] and abs(t - t_d) <= 2 and k not in used)
-            if c:
-                used.add(c[0][1])
-                backend = posts[c[0][1]][0]
+        t_d = None
+        if line and line.get("d_headers_ms") is not None and node.get(pod) in clocks.start:
+            t_d = clocks.to_host(line["recv_ns"] / 1e9 + line["d_headers_ms"] / 1e3, node[pod])
+        info[x["i"]] = {"t": t_d, "ip": ip.get(pod), "pod": pod, "tr": tr, "line": line}
+    assign, ambiguous = match_backend({k: v for k, v in info.items()}, posts)
+    streams = []
+    for x in s["long"]:
+        d = info[x["i"]]
+        pod = d["pod"]
+        backend = posts[assign[x["i"]]][0] if x["i"] in assign else None
         gate = anchors.get(pod, {}).get("gate") if pod in targets else None
-        streams.append({"i": x["i"], "id": x["id"], "trace_lines": len(tr), "pod": pod,
-                        "trace_status": line and line.get("status"), "backend_line_from_pod_ip": backend,
+        streams.append({"i": x["i"], "id": x["id"], "trace_lines": len(d["tr"]), "pod": pod,
+                        "trace_status": d["line"] and d["line"].get("status"), "trace_decode_headers_host": d["t"],
+                        "backend_line_from_pod_ip": backend,
+                        "backend_diff_s": None if backend is None else abs(backend - d["t"]),
                         "attributed": bool(pod and backend is not None), "on_target_pod": pod in targets,
                         "first_event_before_action": x["t_first_event"] is not None and x["t_first_event"] < t_action,
                         "ok": x["ok"], "t_end": x["t_end"], "gate": gate,
                         "meets": bool(pod in targets and backend is not None and x["ok"] and x["t_first_event"] is not None
                                       and x["t_first_event"] < t_action and gate is not None and x["t_end"] > gate)})
-    rec = {"anchors": anchors, "streams": streams, "target_health_poll_errors": th.errors[-20:],
-           "endpointslice_poll_errors": es.errors[-20:]}
+    rec = {"anchors": anchors, "streams": streams, "decode_posts_host_clock": [(iso(t), src) for t, src in posts],
+           "matching_ambiguous": ambiguous}
     err = None
-    if any(s_["trace_lines"] == 0 for s_ in streams):
+    served = {st["pod"] for st in streams if st["pod"] in targets}
+    if any(st_["trace_lines"] == 0 for st_ in streams):
         err = "a long stream has no balancer trace line (log follow or trace missing)"
+    elif ambiguous:
+        err = "ambiguous attribution: two best matchings of streams to decode lines differ in the matched streams"
+    elif any(st_["ok"] and st_["backend_line_from_pod_ip"] is None for st_ in streams):
+        err = "a long stream succeeded but has no decode access line from its balancer pod (decode log incomplete)"
     elif any(not v["ip_recorded"] or not v["probe"]["ok_before_action"] for v in anchors.values()):
         err = "a target pod has no IP or its TCP probe did not run before the action"
-    elif any(v["gate"] is None for n, v in anchors.items() if any(x["pod"] == n for x in streams)):
-        err = "no SIGTERM anchor (probe refusal) or no ALB draining state recorded for a target pod that served a stream"
+    else:
+        for n in served:
+            v = anchors[n]
+            if v["target_health_max_gap_s"] > MAX_POLL_GAP or v["endpointslice_max_gap_s"] > MAX_POLL_GAP:
+                err = (f"target health / EndpointSlice record of {n} incomplete (max gap "
+                       f"{v['target_health_max_gap_s']:.1f} / {v['endpointslice_max_gap_s']:.1f} s)")
+                break
+            if v["sigterm_anchor_first_refused"] is None:
+                err = f"no SIGTERM anchor (probe refusal) for {n}, which served a stream"
+                break
+            if v["target_draining_start"] is None:
+                complete = (v["target_baseline_before_action"] is not None
+                            and v["target_baseline_before_action"][0] != "draining"
+                            and (v["endpointslice_terminating"] is not None or v["deletionTimestamp"]))
+                if complete:
+                    failures.append(f"target_never_draining {n}")
+                else:
+                    err = f"no ALB draining recorded for {n} and the record is not complete enough to judge"
+                    break
     # record only: the earlier rules (original: the pod's deletionTimestamp; D-REV-67: its delete request)
     rec["record_original_rule"] = any(x["ok"] and x["t_start"] < t_action and w.pods.get(n, {}).get("deletion")
                                       and x["t_end"] > parse_ts(w.pods[n]["deletion"])
                                       for x in s["long"] for n in targets)
     rec["record_d_rev_67_rule"] = any(st["pod"] in targets and st["ok"] and anchors[st["pod"]]["delete_request"]
                                       and st["t_end"] > anchors[st["pod"]]["delete_request"] for st in streams)
-    return rec, err, any(x["meets"] for x in streams)
+    rec["t_last_stream_end"] = t_last_stream
+    return rec, err, any(x["meets"] for x in streams), failures
 
 
-def ready_count(a):
-    return sum(1 for p in kjson(a, "get", "pods", "-l", a.balancer_selector)["items"]
-               if not p["metadata"].get("deletionTimestamp") and any(
-                   c.get("type") == "Ready" and c.get("status") == "True"
-                   for c in (p.get("status") or {}).get("conditions") or []))
+def ready_balancers(a):
+    return {p["metadata"]["name"]: p["spec"].get("nodeName")
+            for p in kjson(a, "get", "pods", "-l", a.balancer_selector)["items"]
+            if not p["metadata"].get("deletionTimestamp") and any(
+                c.get("type") == "Ready" and c.get("status") == "True"
+                for c in (p.get("status") or {}).get("conditions") or [])}
 
 
-def run_with_watchers(a, name, targets_fn, action):
-    """Common frame of rollout and drain: watchers, traffic, probes on the target pods, the action, judgement."""
+def run_with_watchers(a, name, targets_fn, action, precheck=None):
+    """Common frame of rollout and drain: clocks, watchers, traffic, probes on the target pods, the action, judgement.
+    Every child process is stopped in a finally block. precheck(ctx) -> reason makes the run INVALID before traffic."""
     logdir = os.path.join(a.out, f"{name}-logs")
-    w = PodWatch(a, logdir)
-    w.start()
-    dec = follow_decode(a, logdir)
-    th = Poller(target_health_fn(a, target_group_arns(a)))
-    es = Poller(endpointslice_fn(a))
-    th.start()
-    es.start()
-    time.sleep(3)
+    os.makedirs(logdir, exist_ok=True)
+    clocks = Clocks(a)
+    dec_pod, dec_node = decode_pod_info(a)
+    bal = [(p["metadata"]["name"], "balancer", p["spec"].get("nodeName"))
+           for p in kjson(a, "get", "pods", "-l", a.balancer_selector)["items"]
+           if (p.get("status") or {}).get("phase") == "Running" and not p["metadata"].get("deletionTimestamp")]
+    clocks.measure("start", [(dec_pod, a.decode_container, dec_node)] + bal)
     targets, ctx = targets_fn()
-    probes = [start_probe(a, n, logdir) for n in targets]
-    tr = Traffic(a, f"{name}-{int(now())}")
-    tr.start()
-    while now() < tr.t_long_start + a.lead:
-        time.sleep(0.2)
-    t_action = now()
-    res = action(ctx)
-    tr.stop(a.tail)
-    time.sleep(3)
-    th.halt.set()
-    es.halt.set()
-    w.stop()
-    for p in probes + [dec]:
-        if p.poll() is None:
-            p.terminate()
+    if precheck:
+        why = precheck(ctx)
+        if why:
+            return None, why, None, None, None, None, None
+    elb = elb_client()
+    w = PodWatch(a, logdir)
+    th = Poller("target-health", target_health_fn(elb, target_group_arns(a, elb)))
+    es = Poller("endpointslices", endpointslice_fn(a))
+    dec, probes, res, tr = None, [], None, None
+    try:
+        w.start()
+        dec = follow_decode(a, logdir, now() - 30)
+        th.start()
+        es.start()
+        time.sleep(3)
+        probes = [start_probe(a, n, logdir) for n in targets]
+        time.sleep(2)
+        tr = Traffic(a, f"{name}-{int(now())}")
+        tr.start()
+        while time.monotonic() < tr.m_long_start + a.lead:
+            time.sleep(0.2)
+        t_action = now()
+        res = action(ctx)
+        tr.stop(a.tail)
+        time.sleep(3)
+        dec_alive = dec.alive()
+    finally:
+        th.halt.set()
+        es.halt.set()
+        if w.is_alive():
+            w.stop()
+        for p in probes + ([dec] if dec else []):
+            p.stop()
+        if tr:
+            tr.stop_short.set()
+    t_obs_end = now()
+    bal_end = [(n, "balancer", nd) for n, nd in ready_balancers(a).items()]
+    clocks.measure("end", [(dec_pod, a.decode_container, dec_node)] + bal_end)
     s = tr.summary()
-    rec, err, met = judge_streams(a, s, w, logdir, th, es, targets, t_action)
+    nodes = sorted({dec_node} | {nd for _, _, nd in bal})
+    csum, cprob = clocks.check(nodes)
+    rec, err, met, fails = judge_streams(a, s, w, logdir, th, es, targets, t_action, clocks, dec_node, t_obs_end)
+    procs = [dec.record()] + [p.record() for p in probes] + [p.record() for p in w.follow.values()]
+    if not err and (not dec_alive or dec.record()["exited_before_stop"]):
+        err = "the decode log follower ended before the end of the check"
+    if not err and cprob:
+        err = "; ".join(cprob)
     rec.update({"targets": targets, "t_action": iso(t_action), "pod_watch": w.pods, "traffic": s,
-                "target_health": th.timeline, "endpointslices": es.timeline})
-    return rec, err, met, s, res, t_action
+                "target_health": th.timeline, "endpointslices": es.timeline, "clocks": clocks.record(),
+                "clock_summary": csum, "processes": procs, "pollers": [th.record(), es.record()],
+                "failures_from_record": fails})
+    write_json(os.path.join(a.out, f"{name}-samples.json"), {"target_health": th.samples, "endpointslices": es.samples})
+    return rec, err, met, s, res, t_action, fails
 
 
 def cmd_rollout(a):
@@ -643,7 +942,7 @@ def cmd_rollout(a):
         st = sh(["kubectl", "-n", a.namespace, "rollout", "status", f"deployment/{a.balancer}", "--timeout=30m"],
                 check=False)
         return {"rc": st.returncode, "stdout": st.stdout[-2000:], "t_done": now()}
-    rec, err, met, s, res, t_action = run_with_watchers(a, "rollout", targets, action)
+    rec, err, met, s, res, t_action, fails = run_with_watchers(a, "rollout", targets, action)
     before = set(rec["targets"])
     after = {p["metadata"]["name"] for p in kjson(a, "get", "pods", "-l", a.balancer_selector)["items"]
              if not p["metadata"].get("deletionTimestamp")}
@@ -653,10 +952,11 @@ def cmd_rollout(a):
         return finish(a, "rollout", rec, "ERROR", err)
     checks = {"rollout_status_ok": res["rc"] == 0, "no_failed_long": not s["long_failed"],
               "no_failed_short": not s["short_failed"], "all_pods_replaced": bool(after) and not (before & after),
-              "a_stream_of_an_old_pod_ends_after_its_sigterm_and_draining": met}
+              "a_stream_of_an_old_pod_ends_after_its_sigterm_and_draining": met,
+              "no_target_never_draining": not fails}
     rec["checks"] = checks
     bad = [k for k, v in checks.items() if not v]
-    return finish(a, "rollout", rec, "OK" if not bad else "FAILED", " ".join(bad))
+    return finish(a, "rollout", rec, "OK" if not bad else "FAILED", " ".join(bad + fails))
 
 
 def cmd_drain(a):
@@ -667,42 +967,71 @@ def cmd_drain(a):
             raise RuntimeError("no balancer pod to find a node from; pass --node")
         return sorted(p["metadata"]["name"] for p in pods if p["spec"].get("nodeName") == node), node
 
+    def precheck(node):   # exactly one Ready balancer on the node, another Ready balancer elsewhere
+        rb = ready_balancers(a)
+        on = [n for n, nd in rb.items() if nd == node]
+        off = [n for n, nd in rb.items() if nd != node]
+        if len(on) != 1 or not off:
+            return f"placement before the drain: {len(on)} Ready balancer(s) on {node}, {len(off)} elsewhere"
+        return None
+
+    state = {"node": None, "uncordon": None}
+
     def action(node):
-        min_ready = [ready_count(a)]
+        state["node"] = node
+        min_ready = [len(ready_balancers(a))]
         stop_poll = threading.Event()
 
         def poll():
             while not stop_poll.is_set():
                 try:
-                    min_ready.append(ready_count(a))
+                    min_ready.append(len(ready_balancers(a)))
                 except Exception:
                     pass
                 time.sleep(1)
         pt = threading.Thread(target=poll, daemon=True)
         pt.start()
-        dr = sh(["kubectl", "drain", node, "--ignore-daemonsets", "--delete-emptydir-data", "--timeout=15m"], check=False)
-        t_done = now()
-        return {"node": node, "dr": dr, "t_done": t_done, "min_ready": min_ready, "stop_poll": stop_poll, "pt": pt}
-    rec, err, met, s, res, t_action = run_with_watchers(a, "drain", targets, action)
-    res["stop_poll"].set()
-    res["pt"].join()
-    un = sh(["kubectl", "uncordon", res["node"]], check=False)
-    time.sleep(5)
+        try:
+            dr = sh(["kubectl", "drain", node, "--ignore-daemonsets", "--delete-emptydir-data", "--timeout=15m"],
+                    check=False)
+        finally:
+            stop_poll.set()
+            pt.join()
+        return {"node": node, "dr": dr, "t_done": now(), "min_ready": min_ready}
+
+    def uncordon():
+        n = state["node"]
+        if not n:
+            return None
+        un = sh(["kubectl", "uncordon", n], check=False)
+        time.sleep(5)
+        unsched = json.loads(sh(["kubectl", "get", "node", n, "-o", "json"]).stdout)["spec"].get("unschedulable")
+        return {"rc": un.returncode, "stderr": un.stderr[-500:], "unschedulable_after": unsched,
+                "ok": un.returncode == 0 and unsched is not True}
+    try:
+        rec, err, met, s, res, t_action, fails = run_with_watchers(a, "drain", targets, action, precheck)
+    finally:
+        state["uncordon"] = uncordon()
+    if rec is None:
+        return finish(a, "drain", {"reason_detail": err}, "INVALID", err)
     placement = {p["metadata"]["name"]: p["spec"].get("nodeName")
                  for p in kjson(a, "get", "pods", "-l", a.balancer_selector)["items"]}
     dr = res["dr"]
     rec.update({"node": res["node"], "balancer_pods_on_node": rec["targets"], "t_drain": iso(t_action),
                 "t_drain_done": iso(res["t_done"]), "drain_stdout": dr.stdout[-3000:], "drain_stderr": dr.stderr[-2000:],
-                "uncordon_rc": un.returncode, "record_min_ready_balancers_during_drain": min(res["min_ready"]),
+                "uncordon": state["uncordon"], "record_min_ready_balancers_during_drain": min(res["min_ready"]),
                 "record_placement_after_uncordon": placement})
+    if not (state["uncordon"] or {}).get("ok"):
+        return finish(a, "drain", rec, "ERROR", "uncordon of the drained node did not succeed")
     if err:
         return finish(a, "drain", rec, "ERROR", err)
     checks = {"drain_exit_0": dr.returncode == 0, "no_failed_long": not s["long_failed"],
               "no_failed_short": not s["short_failed"],
-              "a_stream_of_the_drained_pod_ends_after_its_sigterm_and_draining": met}
+              "a_stream_of_the_drained_pod_ends_after_its_sigterm_and_draining": met,
+              "no_target_never_draining": not fails}
     rec["checks"] = checks
     bad = [k for k, v in checks.items() if not v]
-    return finish(a, "drain", rec, "OK" if not bad else "FAILED", " ".join(bad))
+    return finish(a, "drain", rec, "OK" if not bad else "FAILED", " ".join(bad + fails))
 
 
 def main():
