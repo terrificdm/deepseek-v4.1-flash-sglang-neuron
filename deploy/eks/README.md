@@ -494,7 +494,8 @@ bash deploy/eks/scripts/create-model-bucket.sh check    # a bucket you already h
 `AWS_REGION` with all four Block Public Access settings, versioning, default encryption SSE-S3 and the bucket policy
 [iam/model-bucket-policy.json.tpl](iam/model-bucket-policy.json.tpl), which denies every request that does not use
 TLS. It refuses a bucket that exists. `check` reads these settings back and also fails on a policy statement that
-allows every principal.
+allows every principal. We ran `create` and `check` on a new, empty bucket (both `MODEL_BUCKET OK`; a request without
+TLS got `AccessDenied`) and deleted it afterwards, and `check` on the bucket that holds our model.
 
 Then put the model there once, from a Linux machine with about 520 GB free under `/mnt/nvme` (for example a trn2
 node of the main tutorial), as root, with credentials that can write to the bucket. The disk and the network set the

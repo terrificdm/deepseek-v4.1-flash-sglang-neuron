@@ -446,7 +446,8 @@ bash deploy/eks/scripts/create-model-bucket.sh check    # 已有的桶（只读�
 [scripts/create-model-bucket.sh](scripts/create-model-bucket.sh) 的 `create` 在 `AWS_REGION` 建 `MODEL_S3_URI` 所在的桶，
 打开 Block Public Access 的全部四项、版本控制、默认加密 SSE-S3，并设桶策略
 [iam/model-bucket-policy.json.tpl](iam/model-bucket-policy.json.tpl)（拒绝所有不走 TLS 的请求）。桶已存在时它拒绝执行。
-`check` 读回这些设置，桶策略里有允许所有主体的语句时也判失败。
+`check` 读回这些设置，桶策略里有允许所有主体的语句时也判失败。我们在一个新建的空桶上运行了 `create` 和 `check`（都是
+`MODEL_BUCKET OK`；不走 TLS 的请求被 `AccessDenied` 拒绝），之后删掉了这个桶；也在存放模型的桶上运行了 `check`。
 
 然后把模型放上去（只需一次），
 在一台 `/mnt/nvme` 下有约 520 GB 空闲的 Linux 机器上（例如主教程的 trn2 节点），以 root 执行，并使用有该桶写权限的凭证。
