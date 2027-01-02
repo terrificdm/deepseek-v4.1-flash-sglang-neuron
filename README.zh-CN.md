@@ -19,6 +19,10 @@
 流程：开两台实例 → 主机准备 → 下载权重 → 安装软件 → 节点间 SSH 和站点配置 → 生成节点本地数据 → 启动 → 发请求 →
 冒烟测试 → 压测。
 
+**在 Amazon EKS 上部署：** [deploy/eks/](deploy/eks/README.zh-CN.md) 在 EKS 集群上部署同一套服务（托管节点组，trn2 用
+Capacity Block，Neuron 和 EFA 设备经 DRA 分配，前面是 ALB），附脚本、manifest 和镜像构建。其中的
+[验证情况](deploy/eks/README.zh-CN.md#验证情况)一节写明了我们跑过哪些部分、哪些检查没有通过。
+
 ## 目录
 
 - [概览](#概览)
@@ -1083,6 +1087,7 @@ AgentX c16，3600 秒，压测模式（同第 9 步），只有文本请求：
 | [CHANGELOG.md](CHANGELOG.md) | 各层及其改动 |
 | [requirements/](requirements/) | 实测时服务 venv 和压测客户端的包清单（参考） |
 | [results/](results/) | 我们的实测：AgentX（1214 和原版模型）、精度、接口行为、耗时、第 1 层 |
+| [deploy/eks/](deploy/eks/README.zh-CN.md) | 在 Amazon EKS 上部署：手册、脚本、manifest、镜像构建、验证检查 |
 | [NOTICE](NOTICE)、[PROVENANCE.md](PROVENANCE.md)、[LICENSE](LICENSE) | 内容出处、第三方来源、许可证 |
 
 ## 相关资源

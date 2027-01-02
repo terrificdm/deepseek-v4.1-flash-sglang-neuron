@@ -1,31 +1,96 @@
 #!/bin/bash
-# teardown.sh --yes (control host): deletes what deploy/eks created, in reverse order. Nothing here touches the
-# model bucket, the ECR repository or the Capacity Block (delete those yourself if you want them gone).
-#   1. the Ingress (the controller deletes the ALB, its target group and its security groups) and the namespace
-#   2. the trn2 node group, then the launch template and the EFA security group
-#   3. the cluster with the CPU node group and the add-ons (eksctl delete cluster)
-#   4. the IAM roles and the load balancer controller policy of iam/create-iam.sh
-# Elastic IPs given in TRN2_EIP_ALLOCATION_IDS are only disassociated by the instance termination, not released.
+# teardown.sh --plan | --yes (control host): deletes what deploy/eks created, in reverse order, and keeps what a
+# rebuild needs.
+#   KEPT, never touched: the ECR repository and its images; the S3 bucket and the model under MODEL_S3_URI; the
+#     Elastic IP allocations of TRN2_EIP_ALLOCATION_IDS (terminating the trn2 instances only disassociates them; they
+#     stay allocated, and billed, until you release them); the Capacity Block; the VPC and its subnets.
+#   DELETED:
+#     1. the Ingress (the AWS Load Balancer Controller deletes the ALB, its target group and its security groups),
+#        then the namespace (the PD and balancer pods; the node-local data on NVMe goes with the trn2 instances)
+#     2. the trn2 node group (its instances terminate), then the launch template and the EFA security group
+#     3. the cluster with the CPU node group, the add-ons and the Pod Identity associations (eksctl delete cluster)
+#     4. the IAM roles of iam/create-iam.sh and the load balancer controller policy
+# --plan is read-only: it prints what would be deleted and what is kept. --yes deletes, then checks that the kept
+# resources are still there. kubectl must point at this cluster (checked). Ends with TEARDOWN OK or TEARDOWN PLAN OK.
 source "$(dirname "$0")/lib.sh"
-[ "${1:-}" = --yes ] || die "this deletes the cluster and its IAM roles: run with --yes"
-kubectl -n "$NAMESPACE" delete ingress dsv41 --ignore-not-found --wait=true --timeout=10m || true
-kubectl delete namespace "$NAMESPACE" --ignore-not-found --wait=true --timeout=15m || true
+case "${1:-}" in --yes) PLAN=false ;; --plan) PLAN=true ;; *) die "run with --plan (read-only) or --yes (deletes the cluster and its IAM roles)" ;; esac
+run() { if $PLAN; then echo "  would run: $*"; else "$@"; fi; }
+ECR_REPO=${IMAGE_URI#*/}; ECR_REPO=${ECR_REPO%%@*}; ECR_REPO=${ECR_REPO%%:*}
+
+kept() {   # the resources teardown must not touch; every one must still exist
+  local bad=0 a
+  if $AWS ecr describe-repositories --repository-names "$ECR_REPO" > /dev/null 2>&1; then
+    log "kept: ECR repository $ECR_REPO ($($AWS ecr describe-images --repository-name "$ECR_REPO" --query 'length(imageDetails)' --output text) images)"
+  else echo "  MISSING: ECR repository $ECR_REPO"; bad=1; fi
+  if $AWS s3 ls "${MODEL_S3_URI}SHA256SUMS" > /dev/null 2>&1; then log "kept: model and SHA256SUMS under MODEL_S3_URI"
+  else echo "  MISSING: ${MODEL_S3_URI}SHA256SUMS"; bad=1; fi
+  for a in ${TRN2_EIP_ALLOCATION_IDS:-}; do
+    if $AWS ec2 describe-addresses --allocation-ids "$a" > /dev/null 2>&1; then log "kept: Elastic IP allocation $a"
+    else echo "  MISSING: Elastic IP allocation $a"; bad=1; fi
+  done
+  return $bad
+}
+
+log "teardown of cluster $CLUSTER_NAME in $AWS_REGION ($($PLAN && echo plan, read-only || echo deleting))"
+kept || die "a resource teardown keeps is missing before the start: check EKS_ENV"
+CLUSTER_UP=false
+if EP=$($AWS eks describe-cluster --name "$CLUSTER_NAME" --query cluster.endpoint --output text 2>/dev/null); then
+  CLUSTER_UP=true
+  [ "$(kubectl config view --minify -o jsonpath='{.clusters[0].cluster.server}' 2>/dev/null)" = "$EP" ] \
+    || die "kubectl does not point at $CLUSTER_NAME: aws eks update-kubeconfig --region $AWS_REGION --name $CLUSTER_NAME"
+fi
+
+# 1. Ingress (ALB) and namespace
+if $CLUSTER_UP; then
+  log "1. Ingress $NAMESPACE/dsv41 (the controller deletes the ALB), then namespace $NAMESPACE"
+  run kubectl -n "$NAMESPACE" delete ingress dsv41 --ignore-not-found --wait=true --timeout=10m
+  run kubectl delete namespace "$NAMESPACE" --ignore-not-found --wait=true --timeout=15m
+fi
+
+# 2. trn2 node group, launch template, EFA security group
 if $AWS eks describe-nodegroup --cluster-name "$CLUSTER_NAME" --nodegroup-name "$TRN2_NODEGROUP" > /dev/null 2>&1; then
-  $AWS eks delete-nodegroup --cluster-name "$CLUSTER_NAME" --nodegroup-name "$TRN2_NODEGROUP" > /dev/null
-  $AWS eks wait nodegroup-deleted --cluster-name "$CLUSTER_NAME" --nodegroup-name "$TRN2_NODEGROUP"
+  log "2. node group $TRN2_NODEGROUP (its trn2 instances terminate)"
+  run $AWS eks delete-nodegroup --cluster-name "$CLUSTER_NAME" --nodegroup-name "$TRN2_NODEGROUP" --query nodegroup.status --output text
+  run $AWS eks wait nodegroup-deleted --cluster-name "$CLUSTER_NAME" --nodegroup-name "$TRN2_NODEGROUP"
 fi
 LT=$($AWS ec2 describe-launch-templates --filters Name=launch-template-name,Values="$TRN2_LT_NAME" --query 'LaunchTemplates[0].LaunchTemplateId' --output text 2>/dev/null || true)
-[ -z "$LT" ] || [ "$LT" = None ] || $AWS ec2 delete-launch-template --launch-template-id "$LT" > /dev/null
+if [ -n "$LT" ] && [ "$LT" != None ]; then log "2. launch template $TRN2_LT_NAME"; run $AWS ec2 delete-launch-template --launch-template-id "$LT" --query LaunchTemplate.LaunchTemplateName --output text; fi
 SG=$($AWS ec2 describe-security-groups --filters Name=vpc-id,Values="$VPC_ID" Name=group-name,Values="$TRN2_SG_NAME" --query 'SecurityGroups[0].GroupId' --output text)
-[ "$SG" = None ] || $AWS ec2 delete-security-group --group-id "$SG"
-eksctl delete cluster --name "$CLUSTER_NAME" --region "$AWS_REGION" --wait
+if [ "$SG" != None ]; then
+  log "2. security group $TRN2_SG_NAME"
+  if $PLAN; then echo "  would run: $AWS ec2 delete-security-group --group-id $SG (retried while network interfaces of terminated instances remain)"
+  else   # the interfaces of terminated instances can stay attached to the group for a few minutes
+    for i in $(seq 1 30); do $AWS ec2 delete-security-group --group-id "$SG" 2> /dev/null && break; [ "$i" -lt 30 ] || die "security group $SG still in use"; sleep 20; done
+  fi
+fi
+
+# 3. cluster, CPU node group, add-ons
+if $CLUSTER_UP; then log "3. cluster $CLUSTER_NAME with node group $CPU_NODEGROUP and the add-ons"; run eksctl delete cluster --name "$CLUSTER_NAME" --region "$AWS_REGION" --wait; fi
+
+# 4. IAM roles and the controller policy
 for r in "$CPU_NODE_ROLE" "$TRN2_NODE_ROLE" "$VPC_CNI_ROLE" "$LBC_ROLE" "$MODEL_READER_ROLE"; do
   $AWS iam get-role --role-name "$r" > /dev/null 2>&1 || continue
+  log "4. IAM role $r"
+  for p in $($AWS iam list-instance-profiles-for-role --role-name "$r" --query 'InstanceProfiles[].InstanceProfileName' --output text); do
+    run $AWS iam remove-role-from-instance-profile --instance-profile-name "$p" --role-name "$r"; done
   for p in $($AWS iam list-attached-role-policies --role-name "$r" --query 'AttachedPolicies[].PolicyArn' --output text); do
-    $AWS iam detach-role-policy --role-name "$r" --policy-arn "$p"; done
+    run $AWS iam detach-role-policy --role-name "$r" --policy-arn "$p"; done
   for p in $($AWS iam list-role-policies --role-name "$r" --query PolicyNames --output text); do
-    $AWS iam delete-role-policy --role-name "$r" --policy-name "$p"; done
-  $AWS iam delete-role --role-name "$r"
+    run $AWS iam delete-role-policy --role-name "$r" --policy-name "$p"; done
+  run $AWS iam delete-role --role-name "$r"
 done
-$AWS iam delete-policy --policy-arn "arn:${AWS_PARTITION}:iam::${ACCOUNT_ID}:policy/${LBC_POLICY}" 2>/dev/null || true
-echo TEARDOWN OK
+LBC_POLICY_ARN="arn:${AWS_PARTITION}:iam::${ACCOUNT_ID}:policy/${LBC_POLICY}"
+if $AWS iam get-policy --policy-arn "$LBC_POLICY_ARN" > /dev/null 2>&1; then
+  log "4. IAM policy $LBC_POLICY"
+  for v in $($AWS iam list-policy-versions --policy-arn "$LBC_POLICY_ARN" --query 'Versions[?!IsDefaultVersion].VersionId' --output text); do
+    run $AWS iam delete-policy-version --policy-arn "$LBC_POLICY_ARN" --version-id "$v"; done
+  run $AWS iam delete-policy --policy-arn "$LBC_POLICY_ARN"
+fi
+
+# what is left: the kept resources, and anything the load balancer controller may have left behind
+kept || die "a resource teardown keeps is missing"
+if ! $PLAN; then
+  left=$($AWS ec2 describe-security-groups --filters Name=tag:elbv2.k8s.aws/cluster,Values="$CLUSTER_NAME" --query 'SecurityGroups[].GroupId' --output text)
+  [ -z "$left" ] || echo "  left behind by the load balancer controller (delete by hand): security groups $left"
+fi
+$PLAN && echo "TEARDOWN PLAN OK" || echo "TEARDOWN OK"

@@ -21,6 +21,11 @@ benchmark numbers.
 Flow: launch two instances → host setup → download the weights → install the software → SSH between the nodes and
 the site settings → build the node-local data → start the pair → send requests → smoke test → benchmark.
 
+**On Amazon EKS:** [deploy/eks/](deploy/eks/README.md) deploys the same service on an EKS cluster (managed node
+groups, trn2 on a Capacity Block, Neuron and EFA devices through DRA, an ALB in front), with the scripts, manifests
+and image build. Its [What was validated](deploy/eks/README.md#what-was-validated) section says which parts we ran
+and which checks failed.
+
 ## Contents
 
 - [Overview](#overview)
@@ -1156,6 +1161,7 @@ This tutorial stops at a working, benchmarked deployment. Before production traf
 | [CHANGELOG.md](CHANGELOG.md) | the layers and their changes |
 | [requirements/](requirements/) | package lists of the serving venv and of the benchmark client as measured (reference) |
 | [results/](results/) | our measurements: AgentX (1214 and the original model), accuracy, API checks, times, layer 1 |
+| [deploy/eks/](deploy/eks/README.md) | deployment on Amazon EKS: guide, scripts, manifests, image build, validation checks |
 | [NOTICE](NOTICE), [PROVENANCE.md](PROVENANCE.md), [LICENSE](LICENSE) | origin of the content, third-party sources, license |
 
 ## Related resources
